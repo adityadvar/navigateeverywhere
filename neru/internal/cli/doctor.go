@@ -1,0 +1,186 @@
+package cli
+
+import (
+	"errors"
+
+	"github.com/spf13/cobra"
+
+	"github.com/y3owk1n/neru/internal/adapter/ipc"
+	"github.com/y3owk1n/neru/internal/cli/cliutil"
+	"github.com/y3owk1n/neru/internal/domain"
+)
+
+var (
+	errDaemonUnreachable = errors.New("daemon unreachable")
+	// errClickableRolesUnusable marks a configuration that loads but selects no
+	// accessibility role on this platform, so hints would find nothing.
+	errClickableRolesUnusable = errors.New("no clickable roles apply on this platform")
+)
+
+// DoctorCmd is the CLI doctor command.
+var DoctorCmd = &cobra.Command{
+	Use:   "doctor",
+	Short: "Run diagnostics",
+	Long: `Run a health check of the Neru system.
+
+This command runs client-side checks (IPC socket, config) first,
+then queries the running daemon for component-level health status
+(accessibility permission, overlay, hotkeys, platform capabilities).
+
+The platform_support row is a different question from the component
+health below it. It names the options, actions and mode flags your
+configuration writes that do nothing on this platform. They load and
+the daemon runs, so it never fails the check.
+
+With no daemon running, it still runs the client-side checks and
+prints the capabilities this platform declares, then fails.
+
+Use --json to print every check as one JSON object. The exit status is
+the same either way.`,
+	RunE: func(cmd *cobra.Command, _ []string) error {
+		asJSON, flagErr := cmd.Flags().GetBool("json")
+		if flagErr != nil {
+			return flagErr
+		}
+
+		if asJSON {
+			return runDoctorJSON(cmd)
+		}
+
+		cmd.Println("Neru Doctor - pre-flight checks")
+		cmd.Println()
+		// Client-side checks, which need no daemon.
+		loadResult := doctorConfigLoad()
+
+		rolesUsable := printClickableRolesCheck(cmd, loadResult)
+
+		printPlatformSupportCheck(cmd, loadResult)
+
+		// The endpoint path is per user. With no known user there is no path.
+		endpointPath := ipc.SocketPath()
+		if endpointPath == "" {
+			endpointPath = "cannot be determined for this user"
+		}
+
+		if !ipc.IsServerRunning() {
+			cmd.Printf("  ❌ %-24s %s\n", "ipc_endpoint", "not reachable: "+endpointPath)
+
+			return printClientDoctorWithoutDaemon(cmd)
+		}
+
+		cmd.Printf("  ✅ %-24s %s\n", "ipc_endpoint", endpointPath)
+		cmd.Println()
+		// Daemon-side checks, over IPC.
+		cmd.Println("Querying daemon...")
+		cmd.Println()
+
+		communicator := cliutil.NewIPCCommunicator(timeoutSec)
+
+		ipcResponse, err := communicator.SendCommand(domain.CommandHealth, []string{})
+		if err != nil {
+			cmd.Printf("  ❌ %-24s %s\n", "daemon", "unreachable")
+			cmd.Println()
+			cmd.Println("The daemon endpoint exists but is not responding.")
+			cmd.Println("Try restarting: neru launch")
+
+			return &silentError{err: errDaemonUnreachable}
+		}
+
+		err = formatter.PrintHealth(cmd, ipcResponse)
+
+		if errors.Is(err, cliutil.ErrUnhealthy) {
+			return &silentError{err: err}
+		}
+
+		if err != nil {
+			return err
+		}
+
+		// No usable roles means no hints, so fail the exit status even with a
+		// healthy daemon.
+		if !rolesUsable {
+			return &silentError{err: errClickableRolesUnusable}
+		}
+
+		return nil
+	},
+}
+
+// doctorReport is `neru doctor --json`.
+type doctorReport struct {
+	Healthy         bool                `json:"healthy"`
+	Config          doctorConfig        `json:"config"`
+	ClickableRoles  clickableRolesCheck `json:"clickable_roles"`  //nolint:tagliatelle // snake_case like every key neru prints.
+	PlatformSupport *doctorInert        `json:"platform_support"` //nolint:tagliatelle // snake_case like every key neru prints.
+	IPCEndpoint     doctorEndpoint      `json:"ipc_endpoint"`     //nolint:tagliatelle // snake_case like every key neru prints.
+	Daemon          any                 `json:"daemon"`
+}
+
+// doctorConfig is the configuration the checks judged.
+type doctorConfig struct {
+	Path  string `json:"path"`
+	Error string `json:"error"`
+}
+
+// doctorInert is the platform_support check.
+type doctorInert struct {
+	Inert []inertSetting `json:"inert"`
+}
+
+// doctorEndpoint is where the daemon listens and whether it is reachable.
+type doctorEndpoint struct {
+	Path      string `json:"path"`
+	Reachable bool   `json:"reachable"`
+}
+
+// runDoctorJSON runs the same checks, prints one JSON object, and fails when
+// it's unhealthy.
+func runDoctorJSON(cmd *cobra.Command) error {
+	loadResult := doctorConfigLoad()
+
+	report := doctorReport{
+		Config:         doctorConfig{Path: loadResult.ConfigPath},
+		ClickableRoles: checkClickableRoles(loadResult),
+		IPCEndpoint:    doctorEndpoint{Path: ipc.SocketPath(), Reachable: ipc.IsServerRunning()},
+	}
+
+	if loadResult.ValidationError != nil {
+		report.Config.Error = loadResult.ValidationError.Error()
+	}
+
+	if inert := inertSettings(loadResult); inert != nil {
+		report.PlatformSupport = &doctorInert{Inert: inert}
+	}
+
+	daemonHealthy := false
+
+	if report.IPCEndpoint.Reachable {
+		communicator := cliutil.NewIPCCommunicator(timeoutSec)
+
+		ipcResponse, err := communicator.SendCommand(domain.CommandHealth, []string{})
+		if err == nil {
+			report.Daemon = ipcResponse.Data
+		}
+
+		daemonHealthy = err == nil && ipcResponse.Success
+	}
+
+	report.Healthy = daemonHealthy && report.ClickableRoles.Usable
+
+	err := formatter.PrintJSON(cmd, report)
+	if err != nil {
+		return err
+	}
+
+	if !report.Healthy {
+		return &silentError{err: cliutil.ErrUnhealthy}
+	}
+
+	return nil
+}
+
+func init() {
+	DoctorCmd.Flags().Bool("json", false, "Print the checks as a JSON object")
+
+	RootCmd.AddCommand(DoctorCmd)
+}

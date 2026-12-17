@@ -1,0 +1,2018 @@
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+#include <wayland-client.h>
+#include <xkbcommon/xkbcommon.h>
+
+// Sibling bridge headers and the wlroots protocol headers.
+#include "shm_file.h"
+#include "wlr_protocol/cosmic-toplevel-info.h"
+#include "wlr_protocol/ext-foreign-toplevel-list-v1.h"
+#include "wlr_protocol/foreign-toplevel.h"
+#include "wlr_protocol/layer-shell.h"
+#include "wlr_protocol/relative-pointer-unstable-v1.h"
+#include "wlr_protocol/virtual-keyboard.h"
+#include "wlr_protocol/virtual-pointer.h"
+#include "wlr_protocol/xdg-output.h"
+#include "wlr_protocol/xdg-shell.h"
+#include "wlroots_client.h"
+
+// Pointer callbacks update the cursor cache and forward discovery surface
+// events through the virtual pointer, so the app underneath still gets them.
+static void neru_wlr_pointer_enter(
+    void *data, struct wl_pointer *pointer, uint32_t serial, struct wl_surface *surface, wl_fixed_t sx, wl_fixed_t sy) {
+	NeruWlrootsClient *c = (NeruWlrootsClient *)data;
+	if (c) {
+		c->entered_discovery_surface = NULL;
+		for (int i = 0; i < c->nr_screens; i++) {
+			NeruWaylandScreen *scr = &c->screens[i];
+			if (surface != NULL && surface == scr->discovery_surface) {
+				c->entered_discovery_surface = surface;
+				atomic_store(&c->cursor_x, scr->x + wl_fixed_to_int(sx));
+				atomic_store(&c->cursor_y, scr->y + wl_fixed_to_int(sy));
+				atomic_store(&c->cursor_initialized, 1);
+
+				// Empty input region, so the discovery surface passes input through.
+				if (c->compositor) {
+					struct wl_region *region = wl_compositor_create_region(c->compositor);
+					if (region) {
+						wl_surface_set_input_region(surface, region);
+						wl_region_destroy(region);
+						wl_surface_commit(surface);
+					}
+				}
+				break;
+			}
+		}
+	}
+	(void)pointer;
+	(void)serial;
+}
+
+static void neru_wlr_pointer_leave(
+    void *data, struct wl_pointer *pointer, uint32_t serial, struct wl_surface *surface) {
+	NeruWlrootsClient *c = (NeruWlrootsClient *)data;
+	if (c && surface && surface == c->entered_discovery_surface)
+		c->entered_discovery_surface = NULL;
+	(void)pointer;
+	(void)serial;
+}
+
+static void neru_wlr_pointer_motion(
+    void *data, struct wl_pointer *pointer, uint32_t time, wl_fixed_t sx, wl_fixed_t sy) {
+	NeruWlrootsClient *c = (NeruWlrootsClient *)data;
+	if (c && c->entered_discovery_surface) {
+		for (int i = 0; i < c->nr_screens; i++) {
+			NeruWaylandScreen *scr = &c->screens[i];
+			if (scr->discovery_surface && scr->discovery_surface == c->entered_discovery_surface) {
+				atomic_store(&c->cursor_x, scr->x + wl_fixed_to_int(sx));
+				atomic_store(&c->cursor_y, scr->y + wl_fixed_to_int(sy));
+				break;
+			}
+		}
+	}
+	(void)pointer;
+	(void)time;
+}
+
+static void neru_wlr_sync_vptr_to_cursor(NeruWlrootsClient *c, uint32_t time) {
+	if (!c || !c->vptr || c->nr_screens == 0)
+		return;
+	int minx = 0, miny = 0, maxx = 0, maxy = 0;
+	for (int j = 0; j < c->nr_screens; j++) {
+		NeruWaylandScreen *s = &c->screens[j];
+		if (j == 0 || s->x < minx)
+			minx = s->x;
+		if (j == 0 || s->y < miny)
+			miny = s->y;
+		int r = s->x + s->w, b = s->y + s->h;
+		if (j == 0 || r > maxx)
+			maxx = r;
+		if (j == 0 || b > maxy)
+			maxy = b;
+	}
+	int cx = atomic_load(&c->cursor_x);
+	int cy = atomic_load(&c->cursor_y);
+	zwlr_virtual_pointer_v1_motion_absolute(
+	    c->vptr, time, wl_fixed_from_int(cx - minx), wl_fixed_from_int(cy - miny), wl_fixed_from_int(maxx - minx),
+	    wl_fixed_from_int(maxy - miny));
+}
+
+static void neru_wlr_pointer_button(
+    void *data, struct wl_pointer *pointer, uint32_t serial, uint32_t time, uint32_t button, uint32_t state) {
+	NeruWlrootsClient *c = (NeruWlrootsClient *)data;
+	if (c && c->vptr && c->entered_discovery_surface) {
+		neru_wlr_sync_vptr_to_cursor(c, time);
+		zwlr_virtual_pointer_v1_button(c->vptr, time, button, state);
+		zwlr_virtual_pointer_v1_frame(c->vptr);
+	}
+	(void)pointer;
+	(void)serial;
+}
+
+static void neru_wlr_pointer_axis(
+    void *data, struct wl_pointer *pointer, uint32_t time, uint32_t axis, wl_fixed_t value) {
+	NeruWlrootsClient *c = (NeruWlrootsClient *)data;
+	if (c && c->vptr && c->entered_discovery_surface) {
+		neru_wlr_sync_vptr_to_cursor(c, time);
+		zwlr_virtual_pointer_v1_axis(c->vptr, time, axis, value);
+		zwlr_virtual_pointer_v1_frame(c->vptr);
+	}
+	(void)pointer;
+}
+
+static void neru_wlr_pointer_frame(void *data, struct wl_pointer *pointer) {
+	(void)data;
+	(void)pointer;
+}
+
+static void neru_wlr_pointer_axis_source(void *data, struct wl_pointer *pointer, uint32_t axis_source) {
+	// No-op.
+}
+
+static void neru_wlr_pointer_axis_stop(void *data, struct wl_pointer *pointer, uint32_t time, uint32_t axis) {
+	// No-op.
+}
+
+static void neru_wlr_pointer_axis_discrete(void *data, struct wl_pointer *pointer, uint32_t axis, int32_t discrete) {
+	// No-op.
+}
+
+// Relative pointer listener
+
+static void neru_wlr_relative_motion(
+    void *data, struct zwp_relative_pointer_v1 *zwp_relative_pointer_v1, uint32_t utime_hi, uint32_t utime_lo,
+    wl_fixed_t dx, wl_fixed_t dy, wl_fixed_t dx_unaccel, wl_fixed_t dy_unaccel) {
+	NeruWlrootsClient *c = (NeruWlrootsClient *)data;
+	// Accumulate subpixel deltas and commit whole pixels, so fractional motion
+	// doesn't drift.
+	c->cursor_x_frac += dx;
+	c->cursor_y_frac += dy;
+	int idx = wl_fixed_to_int(c->cursor_x_frac);
+	int idy = wl_fixed_to_int(c->cursor_y_frac);
+	if (idx != 0 || idy != 0) {
+		c->cursor_x_frac -= wl_fixed_from_int(idx);
+		c->cursor_y_frac -= wl_fixed_from_int(idy);
+		atomic_fetch_add(&c->cursor_x, idx);
+		atomic_fetch_add(&c->cursor_y, idy);
+		int in_discovery = 0;
+		for (int i = 0; i < c->nr_screens; i++) {
+			if (c->screens[i].discovery_surface) {
+				in_discovery = 1;
+				break;
+			}
+		}
+		if (!in_discovery)
+			atomic_store(&c->cursor_initialized, 1);
+	}
+	(void)zwp_relative_pointer_v1;
+	(void)utime_hi;
+	(void)utime_lo;
+	(void)dx_unaccel;
+	(void)dy_unaccel;
+}
+
+static const struct zwp_relative_pointer_v1_listener neru_wlr_relative_pointer_listener = {
+    .relative_motion = neru_wlr_relative_motion,
+};
+
+static const struct wl_pointer_listener neru_wlr_pointer_listener = {
+    .enter = neru_wlr_pointer_enter,
+    .leave = neru_wlr_pointer_leave,
+    .motion = neru_wlr_pointer_motion,
+    .button = neru_wlr_pointer_button,
+    .axis = neru_wlr_pointer_axis,
+    .frame = neru_wlr_pointer_frame,
+    .axis_source = neru_wlr_pointer_axis_source,
+    .axis_stop = neru_wlr_pointer_axis_stop,
+    .axis_discrete = neru_wlr_pointer_axis_discrete,
+};
+
+// Seat listener
+
+// The relative pointer feeds physical mouse motion into the cursor cache and
+// hangs off the wl_pointer, so it's rebuilt with it. Without it the cached
+// cursor freezes.
+static void neru_wlr_bind_relative_pointer(NeruWlrootsClient *c) {
+	if (!c->rel_ptr_mgr || !c->pointer || c->rel_ptr)
+		return;
+
+	c->rel_ptr = zwp_relative_pointer_manager_v1_get_relative_pointer(c->rel_ptr_mgr, c->pointer);
+	zwp_relative_pointer_v1_add_listener(c->rel_ptr, &neru_wlr_relative_pointer_listener, c);
+}
+
+// We may ask for a pointer only once the seat reports one. Our own virtual
+// pointer creates one, so a seat starting without gets it when
+// neru_wlr_connect makes the virtual pointer. Connect waits a roundtrip before
+// using c->pointer.
+static void neru_wlr_seat_capabilities(void *data, struct wl_seat *seat, uint32_t capabilities) {
+	NeruWlrootsClient *c = (NeruWlrootsClient *)data;
+	if (!c)
+		return;
+
+	if ((capabilities & WL_SEAT_CAPABILITY_POINTER) && !c->pointer) {
+		c->pointer = wl_seat_get_pointer(seat);
+		wl_pointer_add_listener(c->pointer, &neru_wlr_pointer_listener, c);
+		neru_wlr_bind_relative_pointer(c);
+		return;
+	}
+
+	// Level triggered, so losing the pointer resends with the bit clear. A
+	// request on the dead wl_pointer is a protocol error that kills the
+	// connection.
+	if (!(capabilities & WL_SEAT_CAPABILITY_POINTER) && c->pointer) {
+		if (c->rel_ptr) {
+			zwp_relative_pointer_v1_destroy(c->rel_ptr);
+			c->rel_ptr = NULL;
+		}
+		wl_pointer_release(c->pointer);
+		c->pointer = NULL;
+	}
+}
+
+static void neru_wlr_seat_name(void *data, struct wl_seat *seat, const char *name) {
+	(void)data;
+	(void)seat;
+	(void)name;
+}
+
+static const struct wl_seat_listener neru_wlr_seat_listener = {
+    .capabilities = neru_wlr_seat_capabilities,
+    .name = neru_wlr_seat_name,
+};
+
+typedef struct {
+	NeruWlrootsClient *client;
+	NeruWaylandScreen *screen;
+	struct wl_surface *surface;
+	struct zwlr_layer_surface_v1 *layer_surface;
+	struct wl_buffer *buffer;
+	void *shm_data;
+	size_t shm_size;
+	int width;
+	int height;
+	int configured;
+} NeruCursorDiscoverySurface;
+
+static int neru_wlr_discovery_attach_buffer(NeruWlrootsClient *c, NeruCursorDiscoverySurface *surface);
+
+static void neru_wlr_discovery_configure(
+    void *data, struct zwlr_layer_surface_v1 *layer_surface, uint32_t serial, uint32_t width, uint32_t height) {
+	NeruCursorDiscoverySurface *surface = (NeruCursorDiscoverySurface *)data;
+	zwlr_layer_surface_v1_ack_configure(layer_surface, serial);
+	if (width > 0)
+		surface->width = (int)width;
+	if (height > 0)
+		surface->height = (int)height;
+	surface->configured = 1;
+	neru_wlr_discovery_attach_buffer(surface->client, surface);
+}
+
+static void neru_wlr_discovery_closed(void *data, struct zwlr_layer_surface_v1 *layer_surface) {
+	NeruCursorDiscoverySurface *surface = (NeruCursorDiscoverySurface *)data;
+	surface->configured = -1;
+}
+
+static const struct zwlr_layer_surface_v1_listener neru_wlr_discovery_layer_listener = {
+    .configure = neru_wlr_discovery_configure,
+    .closed = neru_wlr_discovery_closed,
+};
+
+static int neru_wlr_discovery_attach_buffer(NeruWlrootsClient *c, NeruCursorDiscoverySurface *surface) {
+	if (!c || !c->shm || !surface || !surface->surface || surface->width <= 0 || surface->height <= 0)
+		return 0;
+	if (surface->buffer)
+		return 1;
+
+	size_t stride = (size_t)surface->width * 4u;
+	surface->shm_size = stride * (size_t)surface->height;
+	int fd = neru_shm_file_create("neru-cursor-discovery-shm", surface->shm_size);
+	if (fd < 0)
+		return 0;
+
+	surface->shm_data = mmap(NULL, surface->shm_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (surface->shm_data == MAP_FAILED) {
+		surface->shm_data = NULL;
+		close(fd);
+		return 0;
+	}
+	memset(surface->shm_data, 0, surface->shm_size);
+
+	struct wl_shm_pool *pool = wl_shm_create_pool(c->shm, fd, (int)surface->shm_size);
+	if (!pool) {
+		munmap(surface->shm_data, surface->shm_size);
+		surface->shm_data = NULL;
+		close(fd);
+		return 0;
+	}
+
+	surface->buffer =
+	    wl_shm_pool_create_buffer(pool, 0, surface->width, surface->height, (int)stride, WL_SHM_FORMAT_ARGB8888);
+	wl_shm_pool_destroy(pool);
+	close(fd);
+	if (!surface->buffer) {
+		munmap(surface->shm_data, surface->shm_size);
+		surface->shm_data = NULL;
+		return 0;
+	}
+
+	wl_surface_attach(surface->surface, surface->buffer, 0, 0);
+	wl_surface_damage_buffer(surface->surface, 0, 0, INT32_MAX, INT32_MAX);
+	wl_surface_commit(surface->surface);
+
+	return 1;
+}
+
+static void neru_wlr_discovery_destroy(NeruCursorDiscoverySurface *surface) {
+	if (!surface)
+		return;
+	if (surface->surface) {
+		wl_surface_attach(surface->surface, NULL, 0, 0);
+		wl_surface_commit(surface->surface);
+	}
+	if (surface->layer_surface) {
+		zwlr_layer_surface_v1_destroy(surface->layer_surface);
+		surface->layer_surface = NULL;
+	}
+	if (surface->surface) {
+		wl_surface_destroy(surface->surface);
+		surface->surface = NULL;
+	}
+	if (surface->buffer) {
+		wl_buffer_destroy(surface->buffer);
+		surface->buffer = NULL;
+	}
+	if (surface->shm_data) {
+		munmap(surface->shm_data, surface->shm_size);
+		surface->shm_data = NULL;
+	}
+}
+
+static int neru_wlr_create_keymap_fd(const char *keymap, size_t size) {
+	char template[] = "/tmp/neru-vkbd-keymap-XXXXXX";
+	int fd = mkstemp(template);
+	if (fd < 0)
+		return -1;
+
+	unlink(template);
+
+	size_t written = 0;
+	while (written < size) {
+		ssize_t ret = write(fd, keymap + written, size - written);
+		if (ret < 0) {
+			if (errno == EINTR)
+				continue;
+			close(fd);
+			return -1;
+		}
+		written += (size_t)ret;
+	}
+
+	if (lseek(fd, 0, SEEK_SET) < 0) {
+		close(fd);
+		return -1;
+	}
+
+	return fd;
+}
+
+static uint32_t neru_wlr_mod_mask(xkb_mod_index_t idx) {
+	if (idx == XKB_MOD_INVALID || idx >= 32)
+		return 0;
+	return 1u << idx;
+}
+
+static int neru_wlr_setup_virtual_keyboard(NeruWlrootsClient *c) {
+	if (!c || !c->vkeyboard)
+		return 0;
+
+	c->xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+	if (!c->xkb_ctx)
+		return 0;
+
+	// US pc105 on purpose. Modifier indices don't depend on layout and this
+	// keymap only serves injection. Key symbols resolve through xkbcommon in
+	// the overlay keyboard path.
+	struct xkb_rule_names names = {
+	    .rules = "evdev",
+	    .model = "pc105",
+	    .layout = "us",
+	    .variant = NULL,
+	    .options = NULL,
+	};
+
+	c->xkb_keymap = xkb_keymap_new_from_names(c->xkb_ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
+	if (!c->xkb_keymap)
+		return 0;
+
+	char *keymap = xkb_keymap_get_as_string(c->xkb_keymap, XKB_KEYMAP_FORMAT_TEXT_V1);
+	if (!keymap)
+		return 0;
+
+	size_t size = strlen(keymap) + 1;
+	int fd = neru_wlr_create_keymap_fd(keymap, size);
+	if (fd < 0) {
+		free(keymap);
+		return 0;
+	}
+
+	zwp_virtual_keyboard_v1_keymap(c->vkeyboard, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, fd, (uint32_t)size);
+	close(fd);
+	free(keymap);
+
+	c->mod_shift = neru_wlr_mod_mask(xkb_keymap_mod_get_index(c->xkb_keymap, XKB_MOD_NAME_SHIFT));
+	c->mod_ctrl = neru_wlr_mod_mask(xkb_keymap_mod_get_index(c->xkb_keymap, XKB_MOD_NAME_CTRL));
+	c->mod_alt = neru_wlr_mod_mask(xkb_keymap_mod_get_index(c->xkb_keymap, XKB_MOD_NAME_ALT));
+	c->mod_logo = neru_wlr_mod_mask(xkb_keymap_mod_get_index(c->xkb_keymap, XKB_MOD_NAME_LOGO));
+
+	wl_display_flush(c->display);
+	c->vkeyboard_ready = 1;
+
+	return 1;
+}
+
+// xdg_output listener
+
+static void neru_xdg_output_logical_position(void *data, struct zxdg_output_v1 *xdg_output, int32_t x, int32_t y) {
+	NeruWaylandScreen *scr = (NeruWaylandScreen *)data;
+	scr->x = x;
+	scr->y = y;
+	scr->state |= 1;
+}
+
+static void neru_xdg_output_logical_size(void *data, struct zxdg_output_v1 *xdg_output, int32_t w, int32_t h) {
+	NeruWaylandScreen *scr = (NeruWaylandScreen *)data;
+	scr->w = w;
+	scr->h = h;
+	scr->state |= 2;
+}
+
+static void neru_xdg_output_done(void *data, struct zxdg_output_v1 *xdg_output) {
+	// No-op for v3+.
+}
+
+static void neru_xdg_output_name(void *data, struct zxdg_output_v1 *xdg_output, const char *name) {
+	NeruWaylandScreen *scr = (NeruWaylandScreen *)data;
+	if (name) {
+		strncpy(scr->name, name, sizeof(scr->name) - 1);
+		scr->name[sizeof(scr->name) - 1] = '\0';
+	}
+	scr->state |= 4;
+}
+
+static void neru_xdg_output_description(void *data, struct zxdg_output_v1 *xdg_output, const char *description) {
+	// No-op.
+}
+
+static const struct zxdg_output_v1_listener neru_xdg_output_listener = {
+    .logical_position = neru_xdg_output_logical_position,
+    .logical_size = neru_xdg_output_logical_size,
+    .done = neru_xdg_output_done,
+    .name = neru_xdg_output_name,
+    .description = neru_xdg_output_description,
+};
+
+// Foreign-toplevel management
+//
+// Wayland has no core protocol for the focused app.
+// wlr-foreign-toplevel-management (wlroots and KWin, Mutter lacks it) streams
+// a handle per toplevel and marks one ACTIVATED. Its app_id is cached as the
+// focused app's bundle id for per app config.
+//
+// Callbacks run on the dispatch thread and take toplevel_mutex, as does
+// neru_wlr_focused_app_id when Go reads.
+
+static void neru_wlr_toplevel_lock(NeruWlrootsClient *c) {
+	if (c->toplevel_mutex_ready)
+		pthread_mutex_lock(&c->toplevel_mutex);
+}
+
+static void neru_wlr_toplevel_unlock(NeruWlrootsClient *c) {
+	if (c->toplevel_mutex_ready)
+		pthread_mutex_unlock(&c->toplevel_mutex);
+}
+
+static NeruToplevel *neru_wlr_find_toplevel(NeruWlrootsClient *c, struct zwlr_foreign_toplevel_handle_v1 *handle) {
+	NeruToplevel *t;
+	wl_list_for_each(t, &c->toplevels, link) {
+		if (t->handle == handle)
+			return t;
+	}
+	return NULL;
+}
+
+static NeruToplevel *neru_wlr_find_ext_toplevel(NeruWlrootsClient *c, struct ext_foreign_toplevel_handle_v1 *handle) {
+	NeruToplevel *t;
+	wl_list_for_each(t, &c->toplevels, link) {
+		if (t->ext_handle == handle)
+			return t;
+	}
+	return NULL;
+}
+
+static NeruToplevel *neru_wlr_find_cosmic_toplevel(NeruWlrootsClient *c, struct zcosmic_toplevel_handle_v1 *handle) {
+	NeruToplevel *t;
+	wl_list_for_each(t, &c->toplevels, link) {
+		if (t->cosmic_handle == handle)
+			return t;
+	}
+	return NULL;
+}
+
+// Releases a node's handles and frees it. Caller has unlinked it and holds
+// toplevel_mutex.
+static void neru_wlr_free_toplevel(NeruToplevel *t) {
+	if (t->handle)
+		zwlr_foreign_toplevel_handle_v1_destroy(t->handle);
+	if (t->cosmic_handle)
+		zcosmic_toplevel_handle_v1_destroy(t->cosmic_handle);
+	if (t->ext_handle)
+		ext_foreign_toplevel_handle_v1_destroy(t->ext_handle);
+	free(t);
+}
+
+// Recomputes the cached focused app_id and title from committed state. The
+// last activated toplevel with a non-empty app_id wins, else the cache clears.
+// Caller must hold toplevel_mutex.
+static void neru_wlr_recompute_focused(NeruWlrootsClient *c) {
+	// Keep the old app_id so Go wakes only when the app changes.
+	char prev[NERU_APP_ID_LEN];
+	strncpy(prev, c->focused_app_id, NERU_APP_ID_LEN - 1);
+	prev[NERU_APP_ID_LEN - 1] = '\0';
+
+	NeruToplevel *found = NULL;
+	NeruToplevel *t;
+	wl_list_for_each(t, &c->toplevels, link) {
+		if (t->activated && t->app_id[0] != '\0')
+			found = t;
+	}
+	if (found) {
+		strncpy(c->focused_app_id, found->app_id, NERU_APP_ID_LEN - 1);
+		c->focused_app_id[NERU_APP_ID_LEN - 1] = '\0';
+		strncpy(c->focused_title, found->title, NERU_TITLE_LEN - 1);
+		c->focused_title[NERU_TITLE_LEN - 1] = '\0';
+		c->focused_has_geometry = found->has_geometry;
+		memcpy(c->focused_geometry, found->geometry, sizeof(c->focused_geometry));
+	} else {
+		c->focused_app_id[0] = '\0';
+		c->focused_title[0] = '\0';
+		c->focused_has_geometry = 0;
+	}
+
+	// Wake Go. Non-blocking, so the dispatch thread never stalls under
+	// toplevel_mutex. A full pipe drops the byte (EAGAIN), and the reader
+	// queries again on wake.
+	if (c->focus_pipe_ready && strcmp(prev, c->focused_app_id) != 0) {
+		char b = 1;
+		ssize_t n = write(c->focus_pipe[1], &b, 1);
+		(void)n;
+	}
+}
+
+static void neru_wlr_toplevel_title(void *data, struct zwlr_foreign_toplevel_handle_v1 *handle, const char *title) {
+	NeruWlrootsClient *c = (NeruWlrootsClient *)data;
+	if (!c || !title)
+		return;
+	neru_wlr_toplevel_lock(c);
+	NeruToplevel *t = neru_wlr_find_toplevel(c, handle);
+	if (t) {
+		// Buffer until `done` so title commits with app_id and state.
+		strncpy(t->pending_title, title, NERU_TITLE_LEN - 1);
+		t->pending_title[NERU_TITLE_LEN - 1] = '\0';
+		t->has_pending_title = 1;
+	}
+	neru_wlr_toplevel_unlock(c);
+}
+
+static void neru_wlr_toplevel_app_id(void *data, struct zwlr_foreign_toplevel_handle_v1 *handle, const char *app_id) {
+	NeruWlrootsClient *c = (NeruWlrootsClient *)data;
+	if (!c || !app_id)
+		return;
+	neru_wlr_toplevel_lock(c);
+	NeruToplevel *t = neru_wlr_find_toplevel(c, handle);
+	if (t) {
+		// Buffer until `done` so app_id and state commit atomically.
+		strncpy(t->pending_app_id, app_id, NERU_APP_ID_LEN - 1);
+		t->pending_app_id[NERU_APP_ID_LEN - 1] = '\0';
+		t->has_pending_app_id = 1;
+	}
+	neru_wlr_toplevel_unlock(c);
+}
+
+static void neru_wlr_toplevel_output_enter(
+    void *data, struct zwlr_foreign_toplevel_handle_v1 *handle, struct wl_output *output) {
+	(void)data;
+	(void)handle;
+	(void)output;
+}
+
+static void neru_wlr_toplevel_output_leave(
+    void *data, struct zwlr_foreign_toplevel_handle_v1 *handle, struct wl_output *output) {
+	(void)data;
+	(void)handle;
+	(void)output;
+}
+
+static void neru_wlr_toplevel_state(
+    void *data, struct zwlr_foreign_toplevel_handle_v1 *handle, struct wl_array *state) {
+	NeruWlrootsClient *c = (NeruWlrootsClient *)data;
+	if (!c)
+		return;
+	// Each state event has the full set. Derive pending_activated fresh.
+	int activated = 0;
+	uint32_t *entry;
+	wl_array_for_each(entry, state) {
+		if (*entry == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_ACTIVATED)
+			activated = 1;
+	}
+	neru_wlr_toplevel_lock(c);
+	NeruToplevel *t = neru_wlr_find_toplevel(c, handle);
+	if (t)
+		t->pending_activated = activated;
+	neru_wlr_toplevel_unlock(c);
+}
+
+static void neru_wlr_toplevel_done(void *data, struct zwlr_foreign_toplevel_handle_v1 *handle) {
+	NeruWlrootsClient *c = (NeruWlrootsClient *)data;
+	if (!c)
+		return;
+	neru_wlr_toplevel_lock(c);
+	NeruToplevel *t = neru_wlr_find_toplevel(c, handle);
+	if (t) {
+		if (t->has_pending_app_id) {
+			strncpy(t->app_id, t->pending_app_id, NERU_APP_ID_LEN - 1);
+			t->app_id[NERU_APP_ID_LEN - 1] = '\0';
+			t->has_pending_app_id = 0;
+		}
+		if (t->has_pending_title) {
+			strncpy(t->title, t->pending_title, NERU_TITLE_LEN - 1);
+			t->title[NERU_TITLE_LEN - 1] = '\0';
+			t->has_pending_title = 0;
+		}
+		t->activated = t->pending_activated;
+		neru_wlr_recompute_focused(c);
+	}
+	neru_wlr_toplevel_unlock(c);
+}
+
+static void neru_wlr_toplevel_closed(void *data, struct zwlr_foreign_toplevel_handle_v1 *handle) {
+	NeruWlrootsClient *c = (NeruWlrootsClient *)data;
+	if (!c)
+		return;
+	neru_wlr_toplevel_lock(c);
+	NeruToplevel *t = neru_wlr_find_toplevel(c, handle);
+	if (t) {
+		wl_list_remove(&t->link);
+		neru_wlr_free_toplevel(t);
+		neru_wlr_recompute_focused(c);
+	} else {
+		zwlr_foreign_toplevel_handle_v1_destroy(handle);
+	}
+	neru_wlr_toplevel_unlock(c);
+}
+
+static void neru_wlr_toplevel_parent(
+    void *data, struct zwlr_foreign_toplevel_handle_v1 *handle, struct zwlr_foreign_toplevel_handle_v1 *parent) {
+	(void)data;
+	(void)handle;
+	(void)parent;
+}
+
+static const struct zwlr_foreign_toplevel_handle_v1_listener neru_wlr_toplevel_listener = {
+    .title = neru_wlr_toplevel_title,
+    .app_id = neru_wlr_toplevel_app_id,
+    .output_enter = neru_wlr_toplevel_output_enter,
+    .output_leave = neru_wlr_toplevel_output_leave,
+    .state = neru_wlr_toplevel_state,
+    .done = neru_wlr_toplevel_done,
+    .closed = neru_wlr_toplevel_closed,
+    .parent = neru_wlr_toplevel_parent,
+};
+
+static void neru_wlr_manager_toplevel(
+    void *data, struct zwlr_foreign_toplevel_manager_v1 *manager, struct zwlr_foreign_toplevel_handle_v1 *handle) {
+	NeruWlrootsClient *c = (NeruWlrootsClient *)data;
+	(void)manager;
+	if (!c || !handle)
+		return;
+
+	NeruToplevel *node = calloc(1, sizeof(*node));
+	if (!node) {
+		// Out of memory. Drop this window so the handle doesn't leak.
+		zwlr_foreign_toplevel_handle_v1_destroy(handle);
+		return;
+	}
+	node->handle = handle;
+
+	neru_wlr_toplevel_lock(c);
+	wl_list_insert(&c->toplevels, &node->link);
+	neru_wlr_toplevel_unlock(c);
+
+	zwlr_foreign_toplevel_handle_v1_add_listener(handle, &neru_wlr_toplevel_listener, c);
+}
+
+static void neru_wlr_manager_finished(void *data, struct zwlr_foreign_toplevel_manager_v1 *manager) {
+	NeruWlrootsClient *c = (NeruWlrootsClient *)data;
+	(void)manager;
+	if (!c)
+		return;
+
+	// Every handle and the cached focus are stale now. Each handle needs its
+	// own `destroy`, since `finished` invalidates only the manager. A destroyed
+	// proxy gets no more events, so a late `closed` is harmless.
+	neru_wlr_toplevel_lock(c);
+	NeruToplevel *t;
+	NeruToplevel *tmp;
+	wl_list_for_each_safe(t, tmp, &c->toplevels, link) {
+		wl_list_remove(&t->link);
+		neru_wlr_free_toplevel(t);
+	}
+	c->focused_app_id[0] = '\0';
+	c->focused_title[0] = '\0';
+	c->focused_has_geometry = 0;
+	neru_wlr_toplevel_unlock(c);
+
+	// Don't destroy the manager proxy. The server destroys it right after
+	// `finished`, so its `stop` request would hit a dead object. Drop the
+	// reference and wl_display_disconnect reaps it.
+	c->toplevel_mgr = NULL;
+}
+
+static const struct zwlr_foreign_toplevel_manager_v1_listener neru_wlr_manager_listener = {
+    .toplevel = neru_wlr_manager_toplevel,
+    .finished = neru_wlr_manager_finished,
+};
+
+// ext-foreign-toplevel-list + cosmic-toplevel-info (cosmic-comp)
+//
+// ext handles give app_id and title, their zcosmic_toplevel_handle_v1 gives
+// activated state and geometry. An ext `done` commits one window, and an
+// activation clears every other window's since focus `state` events come in
+// either order. The info global's `done` (v2) commits all pending state.
+
+// Applies one node's pending cosmic state. Caller holds toplevel_mutex.
+static void neru_wlr_cosmic_commit(NeruWlrootsClient *c, NeruToplevel *t) {
+	t->has_geometry = t->pending_has_geometry;
+	memcpy(t->geometry, t->pending_geometry, sizeof(t->geometry));
+	if (t->pending_activated) {
+		NeruToplevel *other;
+		wl_list_for_each(other, &c->toplevels, link) { other->activated = 0; }
+	}
+	t->activated = t->pending_activated;
+}
+
+static void neru_wlr_ext_toplevel_closed(void *data, struct ext_foreign_toplevel_handle_v1 *handle) {
+	NeruWlrootsClient *c = (NeruWlrootsClient *)data;
+	if (!c)
+		return;
+	neru_wlr_toplevel_lock(c);
+	NeruToplevel *t = neru_wlr_find_ext_toplevel(c, handle);
+	if (t) {
+		wl_list_remove(&t->link);
+		neru_wlr_free_toplevel(t);
+		neru_wlr_recompute_focused(c);
+	} else {
+		ext_foreign_toplevel_handle_v1_destroy(handle);
+	}
+	neru_wlr_toplevel_unlock(c);
+}
+
+static void neru_wlr_ext_toplevel_done(void *data, struct ext_foreign_toplevel_handle_v1 *handle) {
+	NeruWlrootsClient *c = (NeruWlrootsClient *)data;
+	if (!c)
+		return;
+	neru_wlr_toplevel_lock(c);
+	NeruToplevel *t = neru_wlr_find_ext_toplevel(c, handle);
+	if (t) {
+		if (t->has_pending_app_id) {
+			strncpy(t->app_id, t->pending_app_id, NERU_APP_ID_LEN - 1);
+			t->app_id[NERU_APP_ID_LEN - 1] = '\0';
+			t->has_pending_app_id = 0;
+		}
+		if (t->has_pending_title) {
+			strncpy(t->title, t->pending_title, NERU_TITLE_LEN - 1);
+			t->title[NERU_TITLE_LEN - 1] = '\0';
+			t->has_pending_title = 0;
+		}
+		if (t->cosmic_handle)
+			neru_wlr_cosmic_commit(c, t);
+		neru_wlr_recompute_focused(c);
+	}
+	neru_wlr_toplevel_unlock(c);
+}
+
+static void neru_wlr_ext_toplevel_title(void *data, struct ext_foreign_toplevel_handle_v1 *handle, const char *title) {
+	NeruWlrootsClient *c = (NeruWlrootsClient *)data;
+	if (!c || !title)
+		return;
+	neru_wlr_toplevel_lock(c);
+	NeruToplevel *t = neru_wlr_find_ext_toplevel(c, handle);
+	if (t) {
+		strncpy(t->pending_title, title, NERU_TITLE_LEN - 1);
+		t->pending_title[NERU_TITLE_LEN - 1] = '\0';
+		t->has_pending_title = 1;
+	}
+	neru_wlr_toplevel_unlock(c);
+}
+
+static void neru_wlr_ext_toplevel_app_id(
+    void *data, struct ext_foreign_toplevel_handle_v1 *handle, const char *app_id) {
+	NeruWlrootsClient *c = (NeruWlrootsClient *)data;
+	if (!c || !app_id)
+		return;
+	neru_wlr_toplevel_lock(c);
+	NeruToplevel *t = neru_wlr_find_ext_toplevel(c, handle);
+	if (t) {
+		strncpy(t->pending_app_id, app_id, NERU_APP_ID_LEN - 1);
+		t->pending_app_id[NERU_APP_ID_LEN - 1] = '\0';
+		t->has_pending_app_id = 1;
+	}
+	neru_wlr_toplevel_unlock(c);
+}
+
+static void neru_wlr_ext_toplevel_identifier(
+    void *data, struct ext_foreign_toplevel_handle_v1 *handle, const char *identifier) {
+	(void)data;
+	(void)handle;
+	(void)identifier;
+}
+
+static const struct ext_foreign_toplevel_handle_v1_listener neru_wlr_ext_toplevel_listener = {
+    .closed = neru_wlr_ext_toplevel_closed,
+    .done = neru_wlr_ext_toplevel_done,
+    .title = neru_wlr_ext_toplevel_title,
+    .app_id = neru_wlr_ext_toplevel_app_id,
+    .identifier = neru_wlr_ext_toplevel_identifier,
+};
+
+// The v1 handle events (closed, done, title, app_id) are deprecated since v2,
+// the minimum Neru binds, so they never arrive. Identity and lifetime come
+// from the ext handle.
+static void neru_wlr_cosmic_toplevel_closed(void *data, struct zcosmic_toplevel_handle_v1 *handle) {
+	(void)data;
+	(void)handle;
+}
+
+static void neru_wlr_cosmic_toplevel_done(void *data, struct zcosmic_toplevel_handle_v1 *handle) {
+	(void)data;
+	(void)handle;
+}
+
+static void neru_wlr_cosmic_toplevel_title(void *data, struct zcosmic_toplevel_handle_v1 *handle, const char *title) {
+	(void)data;
+	(void)handle;
+	(void)title;
+}
+
+static void neru_wlr_cosmic_toplevel_app_id(void *data, struct zcosmic_toplevel_handle_v1 *handle, const char *app_id) {
+	(void)data;
+	(void)handle;
+	(void)app_id;
+}
+
+static void neru_wlr_cosmic_toplevel_output_enter(
+    void *data, struct zcosmic_toplevel_handle_v1 *handle, struct wl_output *output) {
+	(void)data;
+	(void)handle;
+	(void)output;
+}
+
+static void neru_wlr_cosmic_toplevel_output_leave(
+    void *data, struct zcosmic_toplevel_handle_v1 *handle, struct wl_output *output) {
+	(void)data;
+	(void)handle;
+	(void)output;
+}
+
+static void neru_wlr_cosmic_toplevel_workspace_enter(
+    void *data, struct zcosmic_toplevel_handle_v1 *handle, struct zcosmic_workspace_handle_v1 *workspace) {
+	(void)data;
+	(void)handle;
+	(void)workspace;
+}
+
+static void neru_wlr_cosmic_toplevel_workspace_leave(
+    void *data, struct zcosmic_toplevel_handle_v1 *handle, struct zcosmic_workspace_handle_v1 *workspace) {
+	(void)data;
+	(void)handle;
+	(void)workspace;
+}
+
+static void neru_wlr_cosmic_toplevel_state(
+    void *data, struct zcosmic_toplevel_handle_v1 *handle, struct wl_array *state) {
+	NeruWlrootsClient *c = (NeruWlrootsClient *)data;
+	if (!c)
+		return;
+	int activated = 0;
+	uint32_t *entry;
+	wl_array_for_each(entry, state) {
+		if (*entry == ZCOSMIC_TOPLEVEL_HANDLE_V1_STATE_ACTIVATED)
+			activated = 1;
+	}
+	neru_wlr_toplevel_lock(c);
+	NeruToplevel *t = neru_wlr_find_cosmic_toplevel(c, handle);
+	if (t)
+		t->pending_activated = activated;
+	neru_wlr_toplevel_unlock(c);
+}
+
+// geometry arrives once per overlapped output, in that output's logical
+// coordinates (cosmic-comp `geo.to_local(output)`), so add the output origin
+// back. Each copy is the same rectangle. An unknown output is skipped, since
+// an output local rectangle passed off as global is worse than none. Only the
+// dispatch thread writes the screen list, so no lock.
+static void neru_wlr_cosmic_toplevel_geometry(
+    void *data, struct zcosmic_toplevel_handle_v1 *handle, struct wl_output *output, int32_t x, int32_t y,
+    int32_t width, int32_t height) {
+	NeruWlrootsClient *c = (NeruWlrootsClient *)data;
+	if (!c)
+		return;
+	int placed = 0;
+	for (int i = 0; i < c->nr_screens; i++) {
+		if (c->screens[i].wl_output == output) {
+			x += c->screens[i].x;
+			y += c->screens[i].y;
+			placed = 1;
+			break;
+		}
+	}
+	neru_wlr_toplevel_lock(c);
+	NeruToplevel *t = neru_wlr_find_cosmic_toplevel(c, handle);
+	if (t) {
+		t->pending_geometry[0] = x;
+		t->pending_geometry[1] = y;
+		t->pending_geometry[2] = width;
+		t->pending_geometry[3] = height;
+		t->pending_has_geometry = placed && width > 0 && height > 0;
+	}
+	neru_wlr_toplevel_unlock(c);
+}
+
+static void neru_wlr_cosmic_toplevel_ext_workspace_enter(
+    void *data, struct zcosmic_toplevel_handle_v1 *handle, struct ext_workspace_handle_v1 *workspace) {
+	(void)data;
+	(void)handle;
+	(void)workspace;
+}
+
+static void neru_wlr_cosmic_toplevel_ext_workspace_leave(
+    void *data, struct zcosmic_toplevel_handle_v1 *handle, struct ext_workspace_handle_v1 *workspace) {
+	(void)data;
+	(void)handle;
+	(void)workspace;
+}
+
+static const struct zcosmic_toplevel_handle_v1_listener neru_wlr_cosmic_toplevel_listener = {
+    .closed = neru_wlr_cosmic_toplevel_closed,
+    .done = neru_wlr_cosmic_toplevel_done,
+    .title = neru_wlr_cosmic_toplevel_title,
+    .app_id = neru_wlr_cosmic_toplevel_app_id,
+    .output_enter = neru_wlr_cosmic_toplevel_output_enter,
+    .output_leave = neru_wlr_cosmic_toplevel_output_leave,
+    .workspace_enter = neru_wlr_cosmic_toplevel_workspace_enter,
+    .workspace_leave = neru_wlr_cosmic_toplevel_workspace_leave,
+    .state = neru_wlr_cosmic_toplevel_state,
+    .geometry = neru_wlr_cosmic_toplevel_geometry,
+    .ext_workspace_enter = neru_wlr_cosmic_toplevel_ext_workspace_enter,
+    .ext_workspace_leave = neru_wlr_cosmic_toplevel_ext_workspace_leave,
+};
+
+static void neru_wlr_ext_list_toplevel(
+    void *data, struct ext_foreign_toplevel_list_v1 *list, struct ext_foreign_toplevel_handle_v1 *handle) {
+	NeruWlrootsClient *c = (NeruWlrootsClient *)data;
+	(void)list;
+	if (!c || !handle)
+		return;
+
+	NeruToplevel *node = calloc(1, sizeof(*node));
+	if (!node) {
+		ext_foreign_toplevel_handle_v1_destroy(handle);
+		return;
+	}
+	node->ext_handle = handle;
+	if (c->cosmic_toplevel_info)
+		node->cosmic_handle = zcosmic_toplevel_info_v1_get_cosmic_toplevel(c->cosmic_toplevel_info, handle);
+
+	neru_wlr_toplevel_lock(c);
+	wl_list_insert(&c->toplevels, &node->link);
+	neru_wlr_toplevel_unlock(c);
+
+	ext_foreign_toplevel_handle_v1_add_listener(handle, &neru_wlr_ext_toplevel_listener, c);
+	if (node->cosmic_handle)
+		zcosmic_toplevel_handle_v1_add_listener(node->cosmic_handle, &neru_wlr_cosmic_toplevel_listener, c);
+}
+
+static void neru_wlr_ext_list_finished(void *data, struct ext_foreign_toplevel_list_v1 *list) {
+	NeruWlrootsClient *c = (NeruWlrootsClient *)data;
+	(void)list;
+	if (!c)
+		return;
+	neru_wlr_toplevel_lock(c);
+	NeruToplevel *t;
+	NeruToplevel *tmp;
+	wl_list_for_each_safe(t, tmp, &c->toplevels, link) {
+		wl_list_remove(&t->link);
+		neru_wlr_free_toplevel(t);
+	}
+	c->focused_app_id[0] = '\0';
+	c->focused_title[0] = '\0';
+	c->focused_has_geometry = 0;
+	neru_wlr_toplevel_unlock(c);
+	// The ext list's `finished` asks the client to destroy the object, unlike
+	// the wlr manager.
+	ext_foreign_toplevel_list_v1_destroy(list);
+	c->ext_toplevel_list = NULL;
+}
+
+static const struct ext_foreign_toplevel_list_v1_listener neru_wlr_ext_list_listener = {
+    .toplevel = neru_wlr_ext_list_toplevel,
+    .finished = neru_wlr_ext_list_finished,
+};
+
+// The v1 `toplevel` and `finished` events are deprecated since v2 and never
+// arrive at the version Neru binds.
+static void neru_wlr_cosmic_info_toplevel(
+    void *data, struct zcosmic_toplevel_info_v1 *info, struct zcosmic_toplevel_handle_v1 *handle) {
+	(void)data;
+	(void)info;
+	(void)handle;
+}
+
+static void neru_wlr_cosmic_info_finished(void *data, struct zcosmic_toplevel_info_v1 *info) {
+	(void)data;
+	(void)info;
+}
+
+// `done` closes a batch of cosmic handle events across windows. Commit
+// anything pending, including geometry that came without an ext `done`.
+static void neru_wlr_cosmic_info_done(void *data, struct zcosmic_toplevel_info_v1 *info) {
+	NeruWlrootsClient *c = (NeruWlrootsClient *)data;
+	(void)info;
+	if (!c)
+		return;
+	neru_wlr_toplevel_lock(c);
+	NeruToplevel *t;
+	wl_list_for_each(t, &c->toplevels, link) {
+		if (t->cosmic_handle)
+			neru_wlr_cosmic_commit(c, t);
+	}
+	neru_wlr_recompute_focused(c);
+	neru_wlr_toplevel_unlock(c);
+}
+
+static const struct zcosmic_toplevel_info_v1_listener neru_wlr_cosmic_info_listener = {
+    .toplevel = neru_wlr_cosmic_info_toplevel,
+    .finished = neru_wlr_cosmic_info_finished,
+    .done = neru_wlr_cosmic_info_done,
+};
+
+// Registry listener
+
+// Wakes Go on a display change. A full pipe drops the byte, and the reader
+// enumerates again on wake.
+static void neru_wlr_screen_signal(NeruWlrootsClient *c) {
+	if (c && c->screen_pipe_ready && c->screen_pipe[1] >= 0) {
+		char b = 1;
+		ssize_t n = write(c->screen_pipe[1], &b, 1);
+		(void)n;
+	}
+}
+
+// wl_output listener for the system client. Only `done` matters. Per
+// xdg-output v3 it follows the xdg_output geometry, so signalling here gives a
+// hotplugged output real bounds. Also fires on resolution and scale changes.
+// user_data is the client pointer, so array compaction can't invalidate it.
+static void neru_wlr_output_geometry(
+    void *data, struct wl_output *output, int32_t x, int32_t y, int32_t phys_w, int32_t phys_h, int32_t subpixel,
+    const char *make, const char *model, int32_t transform) {}
+
+static void neru_wlr_output_mode(
+    void *data, struct wl_output *output, uint32_t flags, int32_t width, int32_t height, int32_t refresh) {}
+
+static void neru_wlr_output_scale(void *data, struct wl_output *output, int32_t factor) {}
+
+static void neru_wlr_output_done(void *data, struct wl_output *output) {
+	NeruWlrootsClient *c = (NeruWlrootsClient *)data;
+	// Skip the initial burst (connected == 0), which ensureWlrootsState reads
+	// synchronously. Only runtime changes wake Go.
+	if (c && c->connected) {
+		neru_wlr_screen_signal(c);
+	}
+}
+
+static const struct wl_output_listener neru_wlr_output_listener = {
+    .geometry = neru_wlr_output_geometry,
+    .mode = neru_wlr_output_mode,
+    .done = neru_wlr_output_done,
+    .scale = neru_wlr_output_scale,
+};
+
+static void neru_wlr_registry_global(
+    void *data, struct wl_registry *registry, uint32_t name, const char *interface, uint32_t version) {
+	NeruWlrootsClient *c = (NeruWlrootsClient *)data;
+
+	if (strcmp(interface, "zwlr_virtual_pointer_manager_v1") == 0) {
+		c->vptr_mgr = wl_registry_bind(registry, name, &zwlr_virtual_pointer_manager_v1_interface, 1);
+	} else if (strcmp(interface, "zwp_virtual_keyboard_manager_v1") == 0) {
+		c->vkeyboard_mgr = wl_registry_bind(registry, name, &zwp_virtual_keyboard_manager_v1_interface, 1);
+	} else if (strcmp(interface, "wl_compositor") == 0) {
+		c->compositor = wl_registry_bind(registry, name, &wl_compositor_interface, 4);
+	} else if (strcmp(interface, "zwlr_layer_shell_v1") == 0) {
+		c->layer_shell = wl_registry_bind(registry, name, &zwlr_layer_shell_v1_interface, 1);
+	} else if (strcmp(interface, "wl_shm") == 0) {
+		c->shm = wl_registry_bind(registry, name, &wl_shm_interface, 1);
+	} else if (strcmp(interface, "zwp_relative_pointer_manager_v1") == 0) {
+		c->rel_ptr_mgr = wl_registry_bind(registry, name, &zwp_relative_pointer_manager_v1_interface, 1);
+	} else if (strcmp(interface, "wl_seat") == 0) {
+		c->seat = wl_registry_bind(registry, name, &wl_seat_interface, 7 < version ? 7 : version);
+		// The pointer comes from the capabilities event, since get_pointer on
+		// a seat that never advertised one kills the connection. A session
+		// with no input device has none, like CI's headless compositor.
+		wl_seat_add_listener(c->seat, &neru_wlr_seat_listener, c);
+	} else if (strcmp(interface, "wl_output") == 0) {
+		if (c->nr_screens < NERU_MAX_OUTPUTS) {
+			NeruWaylandScreen *scr = &c->screens[c->nr_screens];
+			memset(scr, 0, sizeof(*scr));
+			scr->registry_name = name;
+			scr->wl_output = wl_registry_bind(registry, name, &wl_output_interface, 3 < version ? 3 : version);
+			wl_output_add_listener(scr->wl_output, &neru_wlr_output_listener, c);
+			// Runtime hotplug wires xdg_output now. During the initial
+			// roundtrip c->connected is 0 and setup happens in bulk later.
+			if (c->connected && c->xdg_output_mgr) {
+				scr->xdg_output = zxdg_output_manager_v1_get_xdg_output(c->xdg_output_mgr, scr->wl_output);
+				zxdg_output_v1_add_listener(scr->xdg_output, &neru_xdg_output_listener, scr);
+			}
+			c->nr_screens++;
+		}
+	} else if (strcmp(interface, "zxdg_output_manager_v1") == 0) {
+		c->xdg_output_mgr =
+		    wl_registry_bind(registry, name, &zxdg_output_manager_v1_interface, 3 < version ? 3 : version);
+	} else if (strcmp(interface, "zwlr_foreign_toplevel_manager_v1") == 0) {
+		c->toplevel_mgr =
+		    wl_registry_bind(registry, name, &zwlr_foreign_toplevel_manager_v1_interface, 3 < version ? 3 : version);
+		// Attach the listener now. Binding replays a `toplevel` per existing
+		// window on the next roundtrip, and a later listener would miss them.
+		zwlr_foreign_toplevel_manager_v1_add_listener(c->toplevel_mgr, &neru_wlr_manager_listener, c);
+	} else if (strcmp(interface, "ext_foreign_toplevel_list_v1") == 0) {
+		c->ext_toplevel_list_name = name;
+	} else if (strcmp(interface, "zcosmic_toplevel_info_v1") == 0 && version >= 2) {
+		// v2 adds get_cosmic_toplevel (the ext handle extension).
+		c->cosmic_toplevel_info_name = name;
+		c->cosmic_toplevel_info_version = 3 < version ? 3 : version;
+	}
+}
+
+static void neru_wlr_registry_global_remove(void *data, struct wl_registry *registry, uint32_t name) {
+	NeruWlrootsClient *c = (NeruWlrootsClient *)data;
+	(void)registry;
+	if (!c) {
+		return;
+	}
+
+	// Drop the removed output, compact the array so nr_screens stays dense,
+	// then wake Go to enumerate again.
+	for (int i = 0; i < c->nr_screens; i++) {
+		if (c->screens[i].wl_output == NULL || c->screens[i].registry_name != name) {
+			continue;
+		}
+
+		NeruWaylandScreen *scr = &c->screens[i];
+		if (scr->xdg_output) {
+			zxdg_output_v1_destroy(scr->xdg_output);
+		}
+		if (scr->wl_output) {
+			// Release so the compositor frees its output resource too. The
+			// connection outlives the output.
+			if (wl_output_get_version(scr->wl_output) >= WL_OUTPUT_RELEASE_SINCE_VERSION)
+				wl_output_release(scr->wl_output);
+			else
+				wl_output_destroy(scr->wl_output);
+		}
+
+		for (int j = i; j < c->nr_screens - 1; j++) {
+			c->screens[j] = c->screens[j + 1];
+			// Repoint the moved screen's xdg_output user_data at its new slot,
+			// or geometry events would update a neighbor.
+			if (c->screens[j].xdg_output) {
+				zxdg_output_v1_set_user_data(c->screens[j].xdg_output, &c->screens[j]);
+			}
+		}
+		c->nr_screens--;
+		memset(&c->screens[c->nr_screens], 0, sizeof(NeruWaylandScreen));
+
+		neru_wlr_screen_signal(c);
+		break;
+	}
+}
+
+static const struct wl_registry_listener neru_wlr_registry_listener = {
+    .global = neru_wlr_registry_global,
+    .global_remove = neru_wlr_registry_global_remove,
+};
+
+// Dispatch thread
+
+static void *neru_wlr_dispatch_loop(void *arg) {
+	NeruWlrootsClient *c = (NeruWlrootsClient *)arg;
+	int connection_lost = 0;
+	while (c->dispatch_running) {
+		pthread_mutex_lock(&c->display_mutex);
+		if (wl_display_prepare_read(c->display) < 0) {
+			wl_display_dispatch_pending(c->display);
+			pthread_mutex_unlock(&c->display_mutex);
+			continue;
+		}
+		pthread_mutex_unlock(&c->display_mutex);
+
+		// libwayland requires a flush before blocking on poll.
+		wl_display_flush(c->display);
+
+		// Poll without the lock (may block)
+		struct pollfd pfd = {.fd = wl_display_get_fd(c->display), .events = POLLIN, .revents = 0};
+		poll(&pfd, 1, -1);
+
+		pthread_mutex_lock(&c->display_mutex);
+		if (pfd.revents & (POLLERR | POLLHUP)) {
+			// Connection broken. Leave dispatch_running set, since
+			// neru_wlr_disconnect still joins this thread.
+			wl_display_cancel_read(c->display);
+			pthread_mutex_unlock(&c->display_mutex);
+			connection_lost = 1;
+			break;
+		}
+		if (pfd.revents & POLLIN) {
+			if (wl_display_read_events(c->display) < 0) {
+				pthread_mutex_unlock(&c->display_mutex);
+				connection_lost = 1;
+				break;
+			}
+			wl_display_dispatch_pending(c->display);
+		} else {
+			wl_display_cancel_read(c->display);
+		}
+		pthread_mutex_unlock(&c->display_mutex);
+	}
+
+	// On a broken connection (clean disconnect exits with dispatch_running
+	// == 0), close the pipe write ends so Go readers see POLLHUP and fall back
+	// to polling. -1 makes neru_wlr_disconnect's close a no-op. This thread is
+	// the only writer, so no lock.
+	if (connection_lost && c->focus_pipe[1] >= 0) {
+		close(c->focus_pipe[1]);
+		c->focus_pipe[1] = -1;
+	}
+	if (connection_lost && c->screen_pipe[1] >= 0) {
+		close(c->screen_pipe[1]);
+		c->screen_pipe[1] = -1;
+	}
+
+	return NULL;
+}
+
+int neru_wlr_start_dispatch(NeruWlrootsClient *c) {
+	if (!c || c->dispatch_running)
+		return 0;
+	c->dispatch_running = 1;
+	if (pthread_create(&c->dispatch_thread, NULL, neru_wlr_dispatch_loop, c) != 0) {
+		c->dispatch_running = 0;
+		return 0;
+	}
+	return 1;
+}
+
+// Connect & initialize
+
+NeruWlrootsClient *neru_wlr_connect(void) {
+	NeruWlrootsClient *c = calloc(1, sizeof(NeruWlrootsClient));
+	if (!c)
+		return NULL;
+
+	c->display = wl_display_connect(NULL);
+	if (!c->display) {
+		free(c);
+		return NULL;
+	}
+
+	// Toplevel list and mutex must be ready before any toplevel event.
+	wl_list_init(&c->toplevels);
+	pthread_mutex_init(&c->toplevel_mutex, NULL);
+	c->toplevel_mutex_ready = 1;
+
+	// Made before the toplevel listener binds so the initial focus burst
+	// signals too. Reset to -1 first, since 0 is a valid fd. Failure is
+	// non-fatal, Go falls back to polling.
+	c->focus_pipe[0] = -1;
+	c->focus_pipe[1] = -1;
+	if (pipe(c->focus_pipe) == 0) {
+		for (int i = 0; i < 2; i++) {
+			int flags = fcntl(c->focus_pipe[i], F_GETFL, 0);
+			if (flags != -1)
+				fcntl(c->focus_pipe[i], F_SETFL, flags | O_NONBLOCK);
+			int fdflags = fcntl(c->focus_pipe[i], F_GETFD, 0);
+			if (fdflags != -1)
+				fcntl(c->focus_pipe[i], F_SETFD, fdflags | FD_CLOEXEC);
+		}
+		c->focus_pipe_ready = 1;
+	}
+
+	// Same lifecycle as focus_pipe. Without it Go gets no hotplug events and
+	// the overlay follows the cursor.
+	c->screen_pipe[0] = -1;
+	c->screen_pipe[1] = -1;
+	if (pipe(c->screen_pipe) == 0) {
+		for (int i = 0; i < 2; i++) {
+			int flags = fcntl(c->screen_pipe[i], F_GETFL, 0);
+			if (flags != -1)
+				fcntl(c->screen_pipe[i], F_SETFL, flags | O_NONBLOCK);
+			int fdflags = fcntl(c->screen_pipe[i], F_GETFD, 0);
+			if (fdflags != -1)
+				fcntl(c->screen_pipe[i], F_SETFD, fdflags | FD_CLOEXEC);
+		}
+		c->screen_pipe_ready = 1;
+	}
+
+	c->registry = wl_display_get_registry(c->display);
+	wl_registry_add_listener(c->registry, &neru_wlr_registry_listener, c);
+
+	// Roundtrip 1: discover globals.
+	wl_display_roundtrip(c->display);
+
+	if (c->vptr_mgr) {
+		c->vptr = zwlr_virtual_pointer_manager_v1_create_virtual_pointer(c->vptr_mgr, c->seat);
+	}
+
+	if (c->vkeyboard_mgr && c->seat) {
+		c->vkeyboard = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(c->vkeyboard_mgr, c->seat);
+		neru_wlr_setup_virtual_keyboard(c);
+	}
+
+	// Let the seat answer before reading c->pointer. The pointer comes from
+	// the capabilities event, and on a seat without one the virtual pointer
+	// just created brings it into being.
+	wl_display_roundtrip(c->display);
+
+	// Usually bound by the seat handler already. Covers a manager that
+	// arrived after the capability.
+	neru_wlr_bind_relative_pointer(c);
+
+	// Drain the bind time replay of toplevels so the focused app_id is set
+	// before the daemon needs it.
+	if (c->toplevel_mgr) {
+		wl_display_roundtrip(c->display);
+	}
+
+	if (c->xdg_output_mgr) {
+		for (int i = 0; i < c->nr_screens; i++) {
+			NeruWaylandScreen *scr = &c->screens[i];
+			scr->xdg_output = zxdg_output_manager_v1_get_xdg_output(c->xdg_output_mgr, scr->wl_output);
+			zxdg_output_v1_add_listener(scr->xdg_output, &neru_xdg_output_listener, scr);
+		}
+		// Roundtrip 2: xdg_output events.
+		wl_display_roundtrip(c->display);
+	}
+
+	// One toplevel source only. Newer wlroots advertises the ext list beside
+	// the wlr manager, which would track every window twice, and the ext list
+	// alone never says what's activated. So bind the pair only without the wlr
+	// manager and with both halves, after xdg_output replies, since its
+	// geometry is output local.
+	if (!c->toplevel_mgr && c->ext_toplevel_list_name && c->cosmic_toplevel_info_name) {
+		c->cosmic_toplevel_info = wl_registry_bind(
+		    c->registry, c->cosmic_toplevel_info_name, &zcosmic_toplevel_info_v1_interface,
+		    c->cosmic_toplevel_info_version);
+		zcosmic_toplevel_info_v1_add_listener(c->cosmic_toplevel_info, &neru_wlr_cosmic_info_listener, c);
+		c->ext_toplevel_list =
+		    wl_registry_bind(c->registry, c->ext_toplevel_list_name, &ext_foreign_toplevel_list_v1_interface, 1);
+		ext_foreign_toplevel_list_v1_add_listener(c->ext_toplevel_list, &neru_wlr_ext_list_listener, c);
+		// Roundtrip 1 replays every toplevel and asks for its cosmic extension.
+		// Roundtrip 2 drains the resulting state and geometry.
+		wl_display_roundtrip(c->display);
+		wl_display_roundtrip(c->display);
+	}
+
+	// The dispatch thread starts later in neru_wlr_start_dispatch, so it
+	// doesn't fight neru_wlr_init_cursor's roundtrips over reader_count.
+	pthread_mutex_init(&c->display_mutex, NULL);
+
+	c->connected = 1;
+	return c;
+}
+
+void neru_wlr_disconnect(NeruWlrootsClient *c) {
+	if (!c)
+		return;
+
+	int had_dispatch = c->dispatch_running;
+	c->dispatch_running = 0;
+	// Send a sync so the thread wakes from poll.
+	pthread_mutex_lock(&c->display_mutex);
+	if (c->display) {
+		struct wl_callback *cb = wl_display_sync(c->display);
+		wl_display_flush(c->display);
+		if (cb)
+			wl_callback_destroy(cb);
+	}
+	pthread_mutex_unlock(&c->display_mutex);
+	if (had_dispatch)
+		pthread_join(c->dispatch_thread, NULL);
+	pthread_mutex_destroy(&c->display_mutex);
+
+	// The dispatch thread, the only writer, has joined. Closing the read end
+	// gives a blocked Go reader EOF/POLLHUP.
+	if (c->focus_pipe_ready) {
+		if (c->focus_pipe[0] >= 0)
+			close(c->focus_pipe[0]);
+		if (c->focus_pipe[1] >= 0)
+			close(c->focus_pipe[1]);
+		c->focus_pipe[0] = -1;
+		c->focus_pipe[1] = -1;
+		c->focus_pipe_ready = 0;
+	}
+
+	if (c->screen_pipe_ready) {
+		if (c->screen_pipe[0] >= 0)
+			close(c->screen_pipe[0]);
+		if (c->screen_pipe[1] >= 0)
+			close(c->screen_pipe[1]);
+		c->screen_pipe[0] = -1;
+		c->screen_pipe[1] = -1;
+		c->screen_pipe_ready = 0;
+	}
+
+	if (c->vptr) {
+		zwlr_virtual_pointer_v1_destroy(c->vptr);
+	}
+	if (c->vkeyboard) {
+		zwp_virtual_keyboard_v1_destroy(c->vkeyboard);
+	}
+	if (c->rel_ptr) {
+		zwp_relative_pointer_v1_destroy(c->rel_ptr);
+	}
+	// Dispatch thread has joined, so no callback races these destroys.
+	if (c->toplevel_mutex_ready) {
+		NeruToplevel *t;
+		NeruToplevel *tmp;
+		wl_list_for_each_safe(t, tmp, &c->toplevels, link) {
+			wl_list_remove(&t->link);
+			neru_wlr_free_toplevel(t);
+		}
+	}
+	if (c->toplevel_mgr) {
+		zwlr_foreign_toplevel_manager_v1_destroy(c->toplevel_mgr);
+		c->toplevel_mgr = NULL;
+	}
+	if (c->ext_toplevel_list) {
+		ext_foreign_toplevel_list_v1_destroy(c->ext_toplevel_list);
+		c->ext_toplevel_list = NULL;
+	}
+	if (c->cosmic_toplevel_info) {
+		zcosmic_toplevel_info_v1_destroy(c->cosmic_toplevel_info);
+		c->cosmic_toplevel_info = NULL;
+	}
+	if (c->toplevel_mutex_ready) {
+		pthread_mutex_destroy(&c->toplevel_mutex);
+		c->toplevel_mutex_ready = 0;
+	}
+	if (c->xkb_keymap) {
+		xkb_keymap_unref(c->xkb_keymap);
+	}
+	if (c->xkb_ctx) {
+		xkb_context_unref(c->xkb_ctx);
+	}
+	for (int i = 0; i < c->nr_screens; i++) {
+		if (c->screens[i].xdg_output) {
+			zxdg_output_v1_destroy(c->screens[i].xdg_output);
+		}
+	}
+	if (c->display) {
+		wl_display_disconnect(c->display);
+	}
+	free(c);
+}
+
+// Bounds the wait for the compositor to remove the discovery surfaces, one
+// round trip in practice.
+#define NERU_WLR_DISCOVERY_TEARDOWN_TIMEOUT_MS 50
+
+int neru_wlr_refresh_cursor(NeruWlrootsClient *c) {
+	if (!c || !c->layer_shell || !c->compositor || !c->shm || !c->pointer || c->nr_screens == 0)
+		return 0;
+
+	NeruCursorDiscoverySurface surfaces[NERU_MAX_OUTPUTS] = {0};
+	int created = 0;
+	int was_initialized = atomic_load(&c->cursor_initialized);
+	int old_x = atomic_load(&c->cursor_x);
+	int old_y = atomic_load(&c->cursor_y);
+
+	atomic_store(&c->cursor_initialized, 0);
+
+	pthread_mutex_lock(&c->display_mutex);
+	for (int i = 0; i < c->nr_screens; i++) {
+		NeruWaylandScreen *scr = &c->screens[i];
+		if (!scr->wl_output || scr->w <= 0 || scr->h <= 0)
+			continue;
+
+		NeruCursorDiscoverySurface *surface = &surfaces[created];
+		surface->client = c;
+		surface->screen = scr;
+		surface->width = scr->w;
+		surface->height = scr->h;
+		surface->surface = wl_compositor_create_surface(c->compositor);
+		if (!surface->surface)
+			continue;
+
+		scr->discovery_surface = surface->surface;
+		surface->layer_surface = zwlr_layer_shell_v1_get_layer_surface(
+		    c->layer_shell, surface->surface, scr->wl_output, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "neru_cursor_sync");
+		if (!surface->layer_surface) {
+			scr->discovery_surface = NULL;
+			wl_surface_destroy(surface->surface);
+			surface->surface = NULL;
+			continue;
+		}
+
+		zwlr_layer_surface_v1_set_size(surface->layer_surface, scr->w, scr->h);
+		zwlr_layer_surface_v1_set_anchor(
+		    surface->layer_surface, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
+		                                ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM);
+		zwlr_layer_surface_v1_set_exclusive_zone(surface->layer_surface, -1);
+		zwlr_layer_surface_v1_set_keyboard_interactivity(
+		    surface->layer_surface, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+		zwlr_layer_surface_v1_add_listener(surface->layer_surface, &neru_wlr_discovery_layer_listener, surface);
+		wl_surface_commit(surface->surface);
+		created++;
+	}
+	wl_display_flush(c->display);
+	pthread_mutex_unlock(&c->display_mutex);
+
+	if (created == 0) {
+		if (was_initialized) {
+			atomic_store(&c->cursor_x, old_x);
+			atomic_store(&c->cursor_y, old_y);
+			atomic_store(&c->cursor_initialized, 1);
+		}
+		return 0;
+	}
+
+	if (atomic_load(&c->dispatch_running)) {
+		for (int attempt = 0; attempt < 50 && atomic_load(&c->cursor_initialized) == 0; attempt++) {
+			usleep(2000);
+		}
+	} else {
+		pthread_mutex_lock(&c->display_mutex);
+		for (int attempt = 0; attempt < 4 && atomic_load(&c->cursor_initialized) == 0; attempt++) {
+			wl_display_roundtrip(c->display);
+		}
+		pthread_mutex_unlock(&c->display_mutex);
+	}
+
+	int discovered = atomic_load(&c->cursor_initialized);
+
+	pthread_mutex_lock(&c->display_mutex);
+	for (int i = 0; i < created; i++) {
+		if (surfaces[i].screen)
+			surfaces[i].screen->discovery_surface = NULL;
+		neru_wlr_discovery_destroy(&surfaces[i]);
+	}
+	wl_display_flush(c->display);
+	pthread_mutex_unlock(&c->display_mutex);
+
+	// Without a virtual pointer, clicks go over another connection (libei on
+	// KWin) and can overtake the teardown above. A press landing while the
+	// surfaces still cover the screen is lost.
+	if (!c->vptr)
+		neru_wlr_sync(c, NERU_WLR_DISCOVERY_TEARDOWN_TIMEOUT_MS);
+
+	if (!discovered && was_initialized) {
+		atomic_store(&c->cursor_x, old_x);
+		atomic_store(&c->cursor_y, old_y);
+		atomic_store(&c->cursor_initialized, 1);
+	}
+
+	return discovered;
+}
+
+// Initializes the cursor position. Wayland has no global pointer query, so we
+// briefly map transparent layer shell surfaces and read wl_pointer.enter. If
+// the compositor refuses, startup uses the first screen's center and later
+// activations can retry.
+void neru_wlr_init_cursor(NeruWlrootsClient *c) {
+	if (!c || atomic_load(&c->cursor_initialized))
+		return;
+
+	if (neru_wlr_refresh_cursor(c))
+		return;
+
+	if (c->nr_screens > 0) {
+		atomic_store(&c->cursor_x, c->screens[0].x + c->screens[0].w / 2);
+		atomic_store(&c->cursor_y, c->screens[0].y + c->screens[0].h / 2);
+		atomic_store(&c->cursor_initialized, 1);
+	}
+}
+
+// Input injection
+
+int neru_wlr_move_absolute(NeruWlrootsClient *c, int x, int y) {
+	if (!c || !c->vptr)
+		return 0;
+
+	// Bounding box of all screens gives the virtual pointer extent.
+	int minx = 0, miny = 0, maxx = 0, maxy = 0;
+	for (int i = 0; i < c->nr_screens; i++) {
+		NeruWaylandScreen *scr = &c->screens[i];
+		if (i == 0 || scr->x < minx)
+			minx = scr->x;
+		if (i == 0 || scr->y < miny)
+			miny = scr->y;
+		int right = scr->x + scr->w;
+		int bottom = scr->y + scr->h;
+		if (i == 0 || right > maxx)
+			maxx = right;
+		if (i == 0 || bottom > maxy)
+			maxy = bottom;
+	}
+
+	pthread_mutex_lock(&c->display_mutex);
+	zwlr_virtual_pointer_v1_motion_absolute(
+	    c->vptr, 0, wl_fixed_from_int(x - minx), wl_fixed_from_int(y - miny), wl_fixed_from_int(maxx - minx),
+	    wl_fixed_from_int(maxy - miny));
+	zwlr_virtual_pointer_v1_frame(c->vptr);
+	wl_display_flush(c->display);
+	c->cursor_x_frac = 0;
+	c->cursor_y_frac = 0;
+	pthread_mutex_unlock(&c->display_mutex);
+
+	atomic_store(&c->cursor_x, x);
+	atomic_store(&c->cursor_y, y);
+	atomic_store(&c->cursor_initialized, 1);
+
+	return 1;
+}
+
+int neru_wlr_move_relative(NeruWlrootsClient *c, int dx, int dy) {
+	if (!c || !c->vptr)
+		return 0;
+
+	pthread_mutex_lock(&c->display_mutex);
+	zwlr_virtual_pointer_v1_motion(c->vptr, 0, wl_fixed_from_int(dx), wl_fixed_from_int(dy));
+	zwlr_virtual_pointer_v1_frame(c->vptr);
+	wl_display_flush(c->display);
+	pthread_mutex_unlock(&c->display_mutex);
+
+	// Update the cache here. This client never has pointer focus, so it gets
+	// no relative motion and the cache would drift.
+	atomic_fetch_add(&c->cursor_x, dx);
+	atomic_fetch_add(&c->cursor_y, dy);
+	atomic_store(&c->cursor_initialized, 1);
+
+	return 1;
+}
+
+// Button codes from linux/input-event-codes.h
+#define NERU_BTN_LEFT 0x110
+#define NERU_BTN_RIGHT 0x111
+#define NERU_BTN_MIDDLE 0x112
+
+int neru_wlr_button(NeruWlrootsClient *c, int button, int pressed) {
+	if (!c || !c->vptr)
+		return 0;
+
+	pthread_mutex_lock(&c->display_mutex);
+	zwlr_virtual_pointer_v1_button(c->vptr, 0, (uint32_t)button, pressed ? 1 : 0);
+	zwlr_virtual_pointer_v1_frame(c->vptr);
+	wl_display_flush(c->display);
+	pthread_mutex_unlock(&c->display_mutex);
+	return 1;
+}
+
+int neru_wlr_click(NeruWlrootsClient *c, int button) {
+	if (!c || !c->vptr)
+		return 0;
+
+	pthread_mutex_lock(&c->display_mutex);
+	zwlr_virtual_pointer_v1_button(c->vptr, 0, (uint32_t)button, 1);
+	zwlr_virtual_pointer_v1_button(c->vptr, 0, (uint32_t)button, 0);
+	zwlr_virtual_pointer_v1_frame(c->vptr);
+	wl_display_flush(c->display);
+	pthread_mutex_unlock(&c->display_mutex);
+	return 1;
+}
+
+// NERU_WLR_DRAIN_WAIT_MS bounds the wait for the compositor to read.
+#define NERU_WLR_DRAIN_WAIT_MS 100
+
+// Flushes everything queued, waiting while the compositor drains the socket.
+// Otherwise what didn't fit waits for the next request, and a long scroll's
+// tail lands with the next action. Caller holds display_mutex.
+static int neru_wlr_flush_all(NeruWlrootsClient *c) {
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	long long deadline = now.tv_sec * 1000LL + now.tv_nsec / 1000000 + NERU_WLR_DRAIN_WAIT_MS;
+	while (wl_display_flush(c->display) < 0) {
+		if (errno != EAGAIN)
+			return 0;
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		long long left = deadline - (now.tv_sec * 1000LL + now.tv_nsec / 1000000);
+		if (left <= 0)
+			return 0;
+		struct pollfd pfd = {.fd = wl_display_get_fd(c->display), .events = POLLOUT, .revents = 0};
+		// A signal (SIGCHLD from an exec) interrupts poll. Flush again.
+		if (poll(&pfd, 1, (int)left) == 0)
+			return 0;
+	}
+	return 1;
+}
+
+int neru_wlr_scroll_continuous(NeruWlrootsClient *c, int axis, const double *values, int count) {
+	if (!c || !c->vptr || !values || count <= 0)
+		return 0;
+
+	pthread_mutex_lock(&c->display_mutex);
+	for (int i = 0; i < count; i++) {
+		// Source "continuous". A toolkit may round "wheel" values to detents,
+		// and "finger" implies kinetic scrolling and needs axis_stop.
+		zwlr_virtual_pointer_v1_axis_source(c->vptr, WL_POINTER_AXIS_SOURCE_CONTINUOUS);
+		// Plain axis. wlroots leaves delta_discrete zero for it, so the
+		// compositor forwards the fraction without holding it in a v120
+		// accumulator.
+		zwlr_virtual_pointer_v1_axis(c->vptr, 0, (uint32_t)axis, wl_fixed_from_double(values[i]));
+		zwlr_virtual_pointer_v1_frame(c->vptr);
+	}
+	int ok = neru_wlr_flush_all(c);
+	pthread_mutex_unlock(&c->display_mutex);
+	return ok;
+}
+
+int neru_wlr_scroll_batch(NeruWlrootsClient *c, int axis, int *deltas, int *discretes, int count) {
+	if (!c || !c->vptr || !deltas || !discretes || count <= 0)
+		return 0;
+
+	pthread_mutex_lock(&c->display_mutex);
+	for (int i = 0; i < count; i++) {
+		zwlr_virtual_pointer_v1_axis_source(c->vptr, 0);
+		zwlr_virtual_pointer_v1_axis_discrete(c->vptr, 0, (uint32_t)axis, wl_fixed_from_int(deltas[i]), discretes[i]);
+		zwlr_virtual_pointer_v1_frame(c->vptr);
+	}
+	int ok = neru_wlr_flush_all(c);
+	pthread_mutex_unlock(&c->display_mutex);
+	return ok;
+}
+
+static uint32_t neru_wlr_modifier_mask(NeruWlrootsClient *c, const char *modifier) {
+	if (strcmp(modifier, "shift") == 0)
+		return c->mod_shift;
+	if (strcmp(modifier, "ctrl") == 0)
+		return c->mod_ctrl;
+	if (strcmp(modifier, "alt") == 0)
+		return c->mod_alt;
+	if (strcmp(modifier, "cmd") == 0)
+		return c->mod_logo;
+	return 0;
+}
+
+int neru_wlr_modifier_event(NeruWlrootsClient *c, const char *modifier, int is_down) {
+	if (!c || !c->vkeyboard || !c->vkeyboard_ready)
+		return 0;
+
+	uint32_t mask = neru_wlr_modifier_mask(c, modifier);
+	if (mask == 0)
+		return 0;
+
+	if (is_down) {
+		c->depressed_mods |= mask;
+	} else {
+		c->depressed_mods &= ~mask;
+	}
+
+	pthread_mutex_lock(&c->display_mutex);
+	zwp_virtual_keyboard_v1_modifiers(c->vkeyboard, c->depressed_mods, 0, 0, 0);
+	wl_display_flush(c->display);
+	pthread_mutex_unlock(&c->display_mutex);
+
+	return 1;
+}
+
+// Request barrier
+
+// One outstanding wl_display.sync. The callback frees it, so a waiter that
+// gives up leaves nothing dangling.
+typedef struct {
+	NeruWlrootsClient *client;
+	unsigned int id;
+} NeruWlrootsSyncRequest;
+
+static void neru_wlr_sync_done(void *data, struct wl_callback *cb, uint32_t serial) {
+	(void)serial;
+	NeruWlrootsSyncRequest *req = (NeruWlrootsSyncRequest *)data;
+	// Answers come in issue order, so a plain store stays monotonic.
+	atomic_store(&req->client->sync_completed, req->id);
+	wl_callback_destroy(cb);
+	free(req);
+}
+
+static const struct wl_callback_listener neru_wlr_sync_listener = {
+    .done = neru_wlr_sync_done,
+};
+
+// Waiter poll interval. Well under a round trip, coarse enough not to spin.
+#define NERU_WLR_SYNC_POLL_INTERVAL_US 200
+
+int neru_wlr_sync(NeruWlrootsClient *c, int timeout_ms) {
+	if (!c || !c->display || timeout_ms <= 0)
+		return 0;
+
+	// With no dispatch thread nothing reads the answer, so roundtrip here, as
+	// neru_wlr_refresh_cursor does. Never call wl_display_roundtrip while the
+	// dispatch thread sits in wl_display_prepare_read.
+	if (!atomic_load(&c->dispatch_running)) {
+		pthread_mutex_lock(&c->display_mutex);
+		int rc = wl_display_roundtrip(c->display);
+		pthread_mutex_unlock(&c->display_mutex);
+		return rc >= 0;
+	}
+
+	NeruWlrootsSyncRequest *req = calloc(1, sizeof(*req));
+	if (!req)
+		return 0;
+
+	// Read want here only. Once the mutex drops the dispatch thread may answer
+	// and the callback frees req.
+	pthread_mutex_lock(&c->display_mutex);
+	req->client = c;
+	req->id = ++c->sync_issued;
+	unsigned int want = req->id;
+	struct wl_callback *cb = wl_display_sync(c->display);
+	if (cb)
+		wl_callback_add_listener(cb, &neru_wlr_sync_listener, req);
+	wl_display_flush(c->display);
+	if (!cb) {
+		free(req);
+		pthread_mutex_unlock(&c->display_mutex);
+		return 0;
+	}
+	pthread_mutex_unlock(&c->display_mutex);
+
+	for (int waited = 0; waited < timeout_ms * 1000; waited += NERU_WLR_SYNC_POLL_INTERVAL_US) {
+		// Unsigned subtraction, so a wrapped counter still compares right.
+		if ((int)(atomic_load(&c->sync_completed) - want) >= 0)
+			return 1;
+		usleep(NERU_WLR_SYNC_POLL_INTERVAL_US);
+	}
+
+	return (int)(atomic_load(&c->sync_completed) - want) >= 0;
+}
+
+int neru_wlr_get_cursor(NeruWlrootsClient *c, int *x, int *y) {
+	if (!c)
+		return 0;
+	*x = atomic_load(&c->cursor_x);
+	*y = atomic_load(&c->cursor_y);
+	return atomic_load(&c->cursor_initialized);
+}
+
+// Updates the cached cursor when input goes outside the virtual pointer
+// protocol (libei on KDE), so neru_wlr_get_cursor stays current.
+void neru_wlr_set_cursor(NeruWlrootsClient *c, int x, int y) {
+	if (!c)
+		return;
+	atomic_store(&c->cursor_x, x);
+	atomic_store(&c->cursor_y, y);
+	atomic_store(&c->cursor_initialized, 1);
+}
+
+int neru_wlr_screen_count(NeruWlrootsClient *c) {
+	if (!c)
+		return 0;
+
+	// The dispatch thread changes the screen list under display_mutex, so take
+	// it for an untorn count. No wayland call inside, so no deadlock.
+	pthread_mutex_lock(&c->display_mutex);
+	int count = c->nr_screens;
+	pthread_mutex_unlock(&c->display_mutex);
+
+	return count;
+}
+
+int neru_wlr_screen_info(NeruWlrootsClient *c, int idx, int *x, int *y, int *w, int *h, char *name_out, int name_len) {
+	if (!c || idx < 0)
+		return 0;
+
+	// Same lock as neru_wlr_screen_count. Recheck idx inside, since a hotplug
+	// removal can shrink nr_screens.
+	pthread_mutex_lock(&c->display_mutex);
+	if (idx >= c->nr_screens) {
+		pthread_mutex_unlock(&c->display_mutex);
+
+		return 0;
+	}
+
+	NeruWaylandScreen *scr = &c->screens[idx];
+	*x = scr->x;
+	*y = scr->y;
+	*w = scr->w;
+	*h = scr->h;
+	strncpy(name_out, scr->name, (size_t)(name_len - 1));
+	name_out[name_len - 1] = '\0';
+	pthread_mutex_unlock(&c->display_mutex);
+
+	return 1;
+}
+
+int neru_wlr_has_virtual_pointer(NeruWlrootsClient *c) { return c && c->vptr != NULL; }
+
+int neru_wlr_has_virtual_keyboard(NeruWlrootsClient *c) { return c && c->vkeyboard != NULL && c->vkeyboard_ready; }
+
+int neru_wlr_key(NeruWlrootsClient *c, uint32_t keycode, int pressed) {
+	if (!c || !c->vkeyboard || !c->vkeyboard_ready)
+		return 0;
+
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	uint32_t time = (uint32_t)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+
+	pthread_mutex_lock(&c->display_mutex);
+	zwp_virtual_keyboard_v1_key(c->vkeyboard, time, keycode, pressed ? 1 : 0);
+	wl_display_flush(c->display);
+	pthread_mutex_unlock(&c->display_mutex);
+	return 1;
+}
+
+int neru_wlr_has_toplevel_manager(NeruWlrootsClient *c) {
+	return c && (c->toplevel_mgr != NULL || (c->ext_toplevel_list != NULL && c->cosmic_toplevel_info != NULL));
+}
+
+int neru_wlr_has_toplevel_geometry(NeruWlrootsClient *c) {
+	return c && c->ext_toplevel_list != NULL && c->cosmic_toplevel_info != NULL;
+}
+
+int neru_wlr_focused_toplevel_geometry(NeruWlrootsClient *c, int32_t *x, int32_t *y, int32_t *w, int32_t *h) {
+	if (!c || !x || !y || !w || !h)
+		return 0;
+	int ok = 0;
+	neru_wlr_toplevel_lock(c);
+	if (c->focused_app_id[0] != '\0' && c->focused_has_geometry) {
+		*x = c->focused_geometry[0];
+		*y = c->focused_geometry[1];
+		*w = c->focused_geometry[2];
+		*h = c->focused_geometry[3];
+		ok = 1;
+	}
+	neru_wlr_toplevel_unlock(c);
+	return ok;
+}
+
+int neru_wlr_focused_app_id(NeruWlrootsClient *c, char *out, int out_len) {
+	if (!c || !out || out_len <= 0)
+		return 0;
+
+	int ok = 0;
+	neru_wlr_toplevel_lock(c);
+	if (c->focused_app_id[0] != '\0') {
+		strncpy(out, c->focused_app_id, (size_t)(out_len - 1));
+		out[out_len - 1] = '\0';
+		ok = 1;
+	} else {
+		out[0] = '\0';
+	}
+	neru_wlr_toplevel_unlock(c);
+	return ok;
+}
+
+int neru_wlr_focused_app_identity(NeruWlrootsClient *c, char *app_out, int app_len, char *title_out, int title_len) {
+	if (!c || !app_out || app_len <= 0 || !title_out || title_len <= 0)
+		return 0;
+
+	int ok = 0;
+	neru_wlr_toplevel_lock(c);
+	if (c->focused_app_id[0] != '\0') {
+		strncpy(app_out, c->focused_app_id, (size_t)(app_len - 1));
+		app_out[app_len - 1] = '\0';
+		strncpy(title_out, c->focused_title, (size_t)(title_len - 1));
+		title_out[title_len - 1] = '\0';
+		ok = 1;
+	} else {
+		app_out[0] = '\0';
+		title_out[0] = '\0';
+	}
+	neru_wlr_toplevel_unlock(c);
+	return ok;
+}
+
+int neru_wlr_focus_event_fd(NeruWlrootsClient *c) {
+	if (!c || !c->focus_pipe_ready)
+		return -1;
+	return c->focus_pipe[0];
+}
+
+int neru_wlr_screen_event_fd(NeruWlrootsClient *c) {
+	if (!c || !c->screen_pipe_ready)
+		return -1;
+	return c->screen_pipe[0];
+}

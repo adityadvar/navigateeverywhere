@@ -1,0 +1,309 @@
+package hint
+
+import (
+	"fmt"
+	"strings"
+	"sync"
+
+	"go.uber.org/zap"
+
+	"github.com/y3owk1n/neru/internal/domain"
+)
+
+// Manager handles hint generation and management.
+type Manager struct {
+	domain.BaseManager
+
+	hints    *Collection
+	expanded *Collection
+	revision uint64
+	OnRegion func(string, *Collection, uint64) bool
+	onUpdate func([]*Interface) // Callback when filtered hints change
+	mu       sync.Mutex         // Protects onUpdate
+
+	// externalMu, when set, is held by the caller around every method that
+	// calls onUpdate. The callback runs synchronously in the caller's
+	// goroutine, so it can touch the caller's state without locking.
+	externalMu *sync.Mutex
+
+	// Reused buffer for filtered hints.
+	cachedFilteredHints []*Interface
+
+	// exitOnUnmatched keeps the input and skips the redraw on an unmatched
+	// key, so the mode can exit without drawing first.
+	exitOnUnmatched bool
+}
+
+// NewManager creates a new hint manager with the specified logger and an
+// optional external mutex. When non-nil, every method that invokes onUpdate
+// requires the caller to hold externalMu (see requireExternalMuHeld).
+func NewManager(logger *zap.Logger, externalMu *sync.Mutex) *Manager {
+	return &Manager{
+		Logger:     logger,
+		externalMu: externalMu,
+	}
+}
+
+// SetUpdateCallback sets the callback function to be called when filtered hints change.
+func (m *Manager) SetUpdateCallback(callback func([]*Interface)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.onUpdate = callback
+}
+
+// SetExitOnUnmatched makes HandleInput report an unmatched key. Otherwise it
+// resets the input.
+func (m *Manager) SetExitOnUnmatched(exit bool) {
+	m.exitOnUnmatched = exit
+}
+
+// SetHints updates the current hint collection and resets the input state.
+// The caller MUST hold externalMu (when set). See requireExternalMuHeld.
+func (m *Manager) SetHints(hints *Collection) error {
+	err := m.requireExternalMuHeld("SetHints")
+	if err != nil {
+		return err
+	}
+
+	m.hints = hints
+	m.resetRegion()
+
+	if hints == nil {
+		return nil
+	}
+
+	m.mu.Lock()
+	callback := m.onUpdate
+	m.mu.Unlock()
+
+	if callback != nil {
+		callback(hints.All())
+	}
+
+	return nil
+}
+
+// Reset clears the current input.
+// The caller MUST hold externalMu (when set). See requireExternalMuHeld.
+func (m *Manager) Reset() error {
+	err := m.requireExternalMuHeld("Reset")
+	if err != nil {
+		return err
+	}
+
+	m.resetRegion()
+
+	if m.hints == nil {
+		return nil
+	}
+
+	m.mu.Lock()
+	callback := m.onUpdate
+	m.mu.Unlock()
+
+	if callback != nil {
+		callback(m.hints.All())
+	}
+
+	return nil
+}
+
+// Clear resets the session hint state without calling onUpdate. It is for mode
+// teardown after the caller clears the overlay, so old hints and elements can
+// be freed.
+func (m *Manager) Clear() error {
+	err := m.requireExternalMuHeld("Clear")
+	if err != nil {
+		return err
+	}
+
+	m.hints = nil
+	m.cachedFilteredHints = nil
+	m.exitOnUnmatched = false
+	m.resetRegion()
+
+	return nil
+}
+
+// HandleInput appends key to the input and filters hints by prefix. It returns
+// the hint and exactMatch=true on an exact match, and unmatched=true when
+// nothing matches and exitOnUnmatched is set. Otherwise it redraws.
+func (m *Manager) HandleInput(key string) (*Interface, bool, bool, error) {
+	if m.hints == nil {
+		return nil, false, false, nil
+	}
+
+	if len(key) != 1 {
+		return nil, false, false, nil
+	}
+
+	m.SetCurrentInput(m.CurrentInput() + strings.ToUpper(key))
+
+	filtered := m.matching().FilterByPrefix(m.CurrentInput())
+	if m.Logger != nil {
+		m.Logger.Debug("Hints filtered by input", zap.Int("filtered_count", len(filtered)))
+	}
+
+	// A region can be discoverable even when the initial trie has no path for it.
+	if prefix := m.CurrentInput(); len(prefix) == 1 && strings.Contains(regions, prefix) && m.OnRegion != nil {
+		if m.OnRegion(prefix, m.hints, m.revision) && len(filtered) == 0 {
+			// Leave the overview visible while the scan is pending.
+			return nil, false, false, nil
+		}
+	}
+	if len(filtered) == 0 {
+		if m.exitOnUnmatched {
+			return nil, false, true, nil
+		}
+
+		// No matches, so reset the input and show all hints.
+		m.resetRegion()
+
+		err := m.immediateUpdate(m.hints.All())
+		if err != nil {
+			return nil, false, false, err
+		}
+
+		return nil, false, false, nil
+	}
+
+	if cap(m.cachedFilteredHints) < len(filtered) {
+		m.cachedFilteredHints = make([]*Interface, len(filtered))
+	} else {
+		m.cachedFilteredHints = m.cachedFilteredHints[:len(filtered)]
+	}
+
+	for i, h := range filtered {
+		m.cachedFilteredHints[i] = h.WithMatchedPrefix(m.CurrentInput())
+	}
+
+	if len(m.cachedFilteredHints) == 1 && m.cachedFilteredHints[0].Label() == m.CurrentInput() {
+		if m.Logger != nil {
+			m.Logger.Debug("Hint exact match found")
+		}
+
+		return m.cachedFilteredHints[0], true, false, nil
+	}
+
+	err := m.immediateUpdate(m.cachedFilteredHints)
+	if err != nil {
+		return nil, false, false, err
+	}
+
+	return nil, false, false, nil
+}
+
+// FilteredHints returns hints filtered by the current input.
+func (m *Manager) FilteredHints() []*Interface {
+	if m.hints == nil {
+		return nil
+	}
+
+	if m.CurrentInput() == "" {
+		return m.hints.All()
+	}
+
+	return m.matching().FilterByPrefix(m.CurrentInput())
+}
+
+// HandleBackspace removes the last input character and redraws the hints it
+// still matches. On empty input it resets to the full hint set.
+func (m *Manager) HandleBackspace() error {
+	if len(m.CurrentInput()) > 0 {
+		m.SetCurrentInput(m.CurrentInput()[:len(m.CurrentInput())-1])
+
+		if m.CurrentInput() == "" {
+			m.resetRegion()
+		}
+		if m.hints != nil {
+			filtered := m.matching().FilterByPrefix(m.CurrentInput())
+
+			// Reuse cached buffer
+			if cap(m.cachedFilteredHints) < len(filtered) {
+				m.cachedFilteredHints = make([]*Interface, len(filtered))
+			} else {
+				m.cachedFilteredHints = m.cachedFilteredHints[:len(filtered)]
+			}
+
+			for i, h := range filtered {
+				m.cachedFilteredHints[i] = h.WithMatchedPrefix(m.CurrentInput())
+			}
+
+			err := m.immediateUpdate(m.cachedFilteredHints)
+			if err != nil {
+				return err
+			}
+		}
+
+		return nil
+	}
+
+	// Reset to show all hints if backspacing from empty input
+	return m.Reset()
+}
+
+// requireExternalMuHeld returns ErrExternalMuNotHeld when externalMu is set
+// but not held. SetHints, Reset, Clear and immediateUpdate check it. A
+// successful TryLock means the caller forgot to lock.
+func (m *Manager) requireExternalMuHeld(caller string) error {
+	if m.externalMu == nil {
+		return nil
+	}
+
+	if m.externalMu.TryLock() {
+		m.externalMu.Unlock()
+
+		return fmt.Errorf("hint.Manager.%s: %w", caller, ErrExternalMuNotHeld)
+	}
+
+	return nil
+}
+
+// immediateUpdate runs onUpdate synchronously, so a key's redraw happens
+// before HandleInput returns. Caller holds externalMu when set. No defensive
+// copy, since the callback is done with hints when it returns.
+func (m *Manager) immediateUpdate(hints []*Interface) error {
+	err := m.requireExternalMuHeld("immediateUpdate")
+	if err != nil {
+		return err
+	}
+
+	m.mu.Lock()
+	callback := m.onUpdate
+	m.mu.Unlock()
+
+	if callback != nil {
+		callback(hints)
+	}
+
+	return nil
+}
+
+func (m *Manager) resetRegion() {
+	m.revision++
+	m.expanded = nil
+	m.SetCurrentInput("")
+}
+func (m *Manager) matching() *Collection {
+	if m.expanded != nil {
+		return m.expanded
+	}
+	return m.hints
+}
+
+// ApplyRegion runs under the external lock. Ignore scans from earlier visits,
+// even when the user has since selected the same region again.
+func (m *Manager) ApplyRegion(prefix string, revision uint64, expanded *Collection) error {
+	if revision != m.revision || m.CurrentInput() != prefix {
+		return nil
+	}
+	if expanded == nil {
+		if len(m.FilteredHints()) == 0 {
+			return m.Reset()
+		}
+		return nil
+	}
+	m.expanded = expanded
+	return m.immediateUpdate(m.FilteredHints())
+}

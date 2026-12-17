@@ -1,0 +1,617 @@
+package config
+
+import (
+	"fmt"
+	"runtime"
+	"slices"
+	"strings"
+	"unicode"
+
+	"github.com/y3owk1n/neru/internal/derrors"
+	"github.com/y3owk1n/neru/internal/domain"
+	"github.com/y3owk1n/neru/internal/domain/element"
+)
+
+// Field names for the clickable role lists in reports. The per app one
+// includes the index, as other app_configs diagnostics do.
+const (
+	fieldClickableRoles              = "hints.clickable_roles"
+	fieldAppAdditionalClickableRoles = "hints.app_configs[%d].additional_clickable_roles"
+)
+
+// validateClickableRoles refuses entries that are neither a semantic role nor a
+// native role in a known vocabulary. Valid entries that don't apply to this
+// machine pass, so one config serves several. [Config.warnUnresolvableClickableRoles]
+// and `neru roles` / `neru doctor` report those.
+func validateClickableRoles(field string, roles []string) error {
+	resolution := element.ResolveRolesForCurrentPlatform(roles)
+
+	messages := resolution.FatalMessages()
+	if len(messages) == 0 {
+		return nil
+	}
+
+	return derrors.Newf(
+		derrors.CodeInvalidConfig,
+		"%s: %s (run `neru roles` for the accepted role names)",
+		field,
+		strings.Join(messages, "; "),
+	)
+}
+
+// warnUnresolvableClickableRoles warns about roles this platform's
+// accessibility vocabulary can't express, since they draw no hints (ADR 0002,
+// ADR 0008). Native roles for another platform ("atspi:push button" on macOS)
+// stay silent.
+//
+// The shipped list is skipped. It has roles with no Linux or Windows match,
+// and the user never wrote it. A user who types the shipped list out by hand
+// gets no warning (same trade as #1281). Per app extra roles are always
+// checked.
+func (c *Config) warnUnresolvableClickableRoles(warnings *Warnings, goos string) {
+	if !clickableRolesAreShipped(c.Hints.ClickableRoles) {
+		warnUnresolvableRoles(warnings, fieldClickableRoles, c.Hints.ClickableRoles, goos)
+	}
+
+	for idx, appConfig := range c.Hints.AppConfigs {
+		warnUnresolvableRoles(
+			warnings,
+			fmt.Sprintf(fieldAppAdditionalClickableRoles, idx),
+			appConfig.AdditionalClickable,
+			goos,
+		)
+	}
+}
+
+// clickableRolesAreShipped reports whether roles equals the shipped default.
+func clickableRolesAreShipped(roles []string) bool {
+	return slices.Equal(roles, DefaultConfig().Hints.ClickableRoles)
+}
+
+// warnUnresolvableRoles warns once per entry this platform's vocabulary has no
+// name for.
+func warnUnresolvableRoles(warnings *Warnings, field string, roles []string, goos string) {
+	for _, diagnostic := range element.ResolveRoles(roles, goos).Diagnostics {
+		if diagnostic.Kind != element.RoleDiagnosticNoNativeEquivalent {
+			continue
+		}
+
+		warnings.Addf("%s: %s", field, diagnostic.Message())
+	}
+}
+
+// ValidateHints returns the first hints problem and adds roles that draw no
+// hints to warnings (nil discards them).
+//
+// The list order is the order users see errors. The search input checks are
+// split around the boundary highlight check to keep that order stable.
+func (c *Config) ValidateHints(warnings *Warnings) error {
+	checks := []func() error{
+		func() error { return c.validateHintClickableRoles(warnings) },
+		c.validateHintCharacters,
+		c.validateHintColors,
+		c.validateHintLabelUI,
+		c.validateHintSearchInputGeometry,
+		c.validateHintBoundaryHighlight,
+		c.validateHintSearchInputPlacement,
+		c.validateHintScanDepth,
+		c.validateHintMissionControl,
+		c.validateHintVocabulary,
+		func() error { return validateHintsVisionConfig(c.Hints.Vision) },
+		func() error { return validateHintsContourConfig(c.Hints.Contour) },
+	}
+
+	for _, check := range checks {
+		checkErr := check()
+		if checkErr != nil {
+			return checkErr
+		}
+	}
+
+	return nil
+}
+
+// validateHintClickableRoles checks the global and per app clickable roles.
+// All refusals run before any warning.
+func (c *Config) validateHintClickableRoles(warnings *Warnings) error {
+	if c.Hints.Enabled && len(c.Hints.ClickableRoles) == 0 {
+		return derrors.New(derrors.CodeInvalidConfig,
+			"hints.clickable_roles cannot be empty when hints are enabled")
+	}
+
+	rolesErr := validateClickableRoles(fieldClickableRoles, c.Hints.ClickableRoles)
+	if rolesErr != nil {
+		return rolesErr
+	}
+
+	for idx, appConfig := range c.Hints.AppConfigs {
+		appRolesErr := validateClickableRoles(
+			fmt.Sprintf(fieldAppAdditionalClickableRoles, idx),
+			appConfig.AdditionalClickable,
+		)
+		if appRolesErr != nil {
+			return appRolesErr
+		}
+	}
+
+	c.warnUnresolvableClickableRoles(warnings, runtime.GOOS)
+
+	return nil
+}
+
+// validateHintCharacters checks the hint label alphabet: at least two
+// characters, ASCII only, and no repeats after case folding since matching
+// ignores case.
+func (c *Config) validateHintCharacters() error {
+	if strings.TrimSpace(c.Hints.HintCharacters) == "" {
+		return derrors.New(derrors.CodeInvalidConfig, "hint_characters cannot be empty")
+	}
+
+	if len(c.Hints.HintCharacters) < MinCharactersLength {
+		return derrors.New(
+			derrors.CodeInvalidConfig,
+			"hint_characters must contain at least 2 characters",
+		)
+	}
+
+	for _, char := range c.Hints.HintCharacters {
+		if char > unicode.MaxASCII {
+			return derrors.New(
+				derrors.CodeInvalidConfig,
+				"hint_characters can only contain ASCII characters",
+			)
+		}
+	}
+
+	seen := make(map[rune]struct{}, len(c.Hints.HintCharacters))
+
+	for _, char := range c.Hints.HintCharacters {
+		upper := unicode.ToUpper(char)
+
+		_, duplicate := seen[upper]
+		if duplicate {
+			return derrors.Newf(
+				derrors.CodeInvalidConfig,
+				"hint_characters contains duplicate character %q",
+				char,
+			)
+		}
+
+		seen[upper] = struct{}{}
+	}
+
+	return nil
+}
+
+// validateHintColors checks every color the hints overlay draws with.
+func (c *Config) validateHintColors() error {
+	return validateColors([]colorField{
+		{c.Hints.UI.BackgroundColor, "hints.ui.background_color"},
+		{c.Hints.UI.TextColor, "hints.ui.text_color"},
+		{c.Hints.UI.MatchedTextColor, "hints.ui.matched_text_color"},
+		{c.Hints.UI.BorderColor, "hints.ui.border_color"},
+		{c.Hints.SearchInputUI.BackgroundColor, "hints.search_input_ui.background_color"},
+		{c.Hints.SearchInputUI.TextColor, "hints.search_input_ui.text_color"},
+		{c.Hints.SearchInputUI.BorderColor, "hints.search_input_ui.border_color"},
+		{c.Hints.BoundaryHighlight.BackgroundColor, "hints.boundary_highlight.background_color"},
+		{c.Hints.BoundaryHighlight.BorderColor, "hints.boundary_highlight.border_color"},
+	})
+}
+
+// validateHintLabelUI checks hint label size and shape, and defaults an unset
+// placement.
+func (c *Config) validateHintLabelUI() error {
+	if c.Hints.UI.FontSize < 1 || c.Hints.UI.FontSize > maxFontSize {
+		return derrors.Newf(
+			derrors.CodeInvalidConfig,
+			"hints.ui.font_size must be between 1 and %d",
+			maxFontSize,
+		)
+	}
+
+	radiusErr := validateMinValue(c.Hints.UI.BorderRadius, -1, "hints.ui.border_radius")
+	if radiusErr != nil {
+		return radiusErr
+	}
+
+	paddingXErr := validateMinValue(c.Hints.UI.PaddingX, -1, "hints.ui.padding_x")
+	if paddingXErr != nil {
+		return paddingXErr
+	}
+
+	paddingYErr := validateMinValue(c.Hints.UI.PaddingY, -1, "hints.ui.padding_y")
+	if paddingYErr != nil {
+		return paddingYErr
+	}
+
+	if c.Hints.UI.BorderWidth < 0 {
+		return derrors.New(derrors.CodeInvalidConfig, "hints.ui.border_width must be non-negative")
+	}
+
+	return c.settleHintPlacement()
+}
+
+// settleHintPlacement defaults an unset hints.ui.placement and refuses a value
+// HintPlacements() doesn't list.
+func (c *Config) settleHintPlacement() error {
+	if c.Hints.UI.Placement == "" {
+		c.Hints.UI.Placement = HintPlacementDefault
+
+		return nil
+	}
+
+	placements := HintPlacements()
+	if slices.Contains(placements, c.Hints.UI.Placement) {
+		return nil
+	}
+
+	return derrors.Newf(
+		derrors.CodeInvalidConfig,
+		"hints.ui.placement must be one of %s",
+		strings.Join(placements, ", "),
+	)
+}
+
+// validateHintSearchInputGeometry checks the search input's size and shape.
+// Its position is checked after the boundary highlight.
+func (c *Config) validateHintSearchInputGeometry() error {
+	if c.Hints.SearchInputUI.FontSize < 1 || c.Hints.SearchInputUI.FontSize > maxFontSize {
+		return derrors.Newf(
+			derrors.CodeInvalidConfig,
+			"hints.search_input_ui.font_size must be between 1 and %d",
+			maxFontSize,
+		)
+	}
+
+	radiusErr := validateMinValue(
+		c.Hints.SearchInputUI.BorderRadius,
+		-1,
+		"hints.search_input_ui.border_radius",
+	)
+	if radiusErr != nil {
+		return radiusErr
+	}
+
+	paddingXErr := validateMinValue(
+		c.Hints.SearchInputUI.PaddingX,
+		-1,
+		"hints.search_input_ui.padding_x",
+	)
+	if paddingXErr != nil {
+		return paddingXErr
+	}
+
+	paddingYErr := validateMinValue(
+		c.Hints.SearchInputUI.PaddingY,
+		-1,
+		"hints.search_input_ui.padding_y",
+	)
+	if paddingYErr != nil {
+		return paddingYErr
+	}
+
+	if c.Hints.SearchInputUI.BorderWidth < 0 {
+		return derrors.New(
+			derrors.CodeInvalidConfig,
+			"hints.search_input_ui.border_width must be non-negative",
+		)
+	}
+
+	return nil
+}
+
+// validateHintBoundaryHighlight checks the outline drawn around the element a
+// hint points at.
+func (c *Config) validateHintBoundaryHighlight() error {
+	if c.Hints.BoundaryHighlight.BorderWidth < 0 {
+		return derrors.New(
+			derrors.CodeInvalidConfig,
+			"hints.boundary_highlight.border_width must be non-negative",
+		)
+	}
+
+	return validateMinValue(
+		c.Hints.BoundaryHighlight.BorderRadius,
+		-1,
+		"hints.boundary_highlight.border_radius",
+	)
+}
+
+// validateHintSearchInputPlacement checks the search input's position against
+// SearchInputPositions() and its width.
+func (c *Config) validateHintSearchInputPlacement() error {
+	positions := SearchInputPositions()
+	if !slices.Contains(positions, c.Hints.SearchInputUI.Position) {
+		return derrors.Newf(
+			derrors.CodeInvalidConfig,
+			"hints.search_input_ui.position must be one of %s",
+			strings.Join(positions, ", "),
+		)
+	}
+
+	return validateMinValue(c.Hints.SearchInputUI.Width, 1, "hints.search_input_ui.width")
+}
+
+// validateHintScanDepth checks how deep the accessibility tree walk may go.
+func (c *Config) validateHintScanDepth() error {
+	return validateMinValue(c.Hints.MaxDepth, 0, "hints.max_depth")
+}
+
+// validateHintMissionControl checks the steps run as Mission Control opens and
+// closes, and the settings they depend on.
+func (c *Config) validateHintMissionControl() error {
+	if (len(c.Hints.OnMissionControlActivated) > 0 ||
+		len(c.Hints.OnMissionControlDeactivated) > 0) &&
+		!c.Hints.DetectMissionControl {
+		return derrors.Newf(
+			derrors.CodeInvalidConfig,
+			"hints.on_mission_control_activated/deactivated requires hints.detect_mission_control = true",
+		)
+	}
+
+	if c.Hints.DetectMissionControl && !c.Hints.IncludeDockHints {
+		return derrors.Newf(
+			derrors.CodeInvalidConfig,
+			"hints.detect_mission_control requires hints.include_dock_hints = true "+
+				"(dock windows are the only element source available during Mission Control)",
+		)
+	}
+
+	activatedErr := validateHookSteps(
+		"hints.on_mission_control_activated",
+		c.Hints.OnMissionControlActivated,
+	)
+	if activatedErr != nil {
+		return activatedErr
+	}
+
+	return validateHookSteps(
+		"hints.on_mission_control_deactivated",
+		c.Hints.OnMissionControlDeactivated,
+	)
+}
+
+// validateHookSteps checks one list of steps run when an event fires.
+func validateHookSteps(field string, steps []string) error {
+	for idx, actionStr := range steps {
+		trimmed := strings.TrimSpace(actionStr)
+		if trimmed == "" {
+			return derrors.Newf(
+				derrors.CodeInvalidConfig,
+				"%s[%d] cannot be empty",
+				field,
+				idx,
+			)
+		}
+
+		stepErr := validateHotkeyActionString(trimmed)
+		if stepErr != nil {
+			return derrors.Newf(
+				derrors.CodeInvalidConfig,
+				"%s[%d]: %v",
+				field,
+				idx,
+				stepErr,
+			)
+		}
+	}
+
+	return nil
+}
+
+// validateHintVocabulary checks the enum settings for element discovery and
+// label order.
+func (c *Config) validateHintVocabulary() error {
+	switch c.Hints.Strategy {
+	case domain.StrategyAXTree, domain.StrategyVision, domain.StrategyContour,
+		domain.StrategySegment, "":
+	default:
+		return derrors.Newf(
+			derrors.CodeInvalidConfig,
+			"hints.strategy must be %q, %q, %q, or %q",
+			domain.StrategyAXTree, domain.StrategyVision, domain.StrategyContour,
+			domain.StrategySegment,
+		)
+	}
+
+	switch c.Hints.Segment.Targets {
+	case domain.SegmentTargetsWords,
+		domain.SegmentTargetsPhrases,
+		domain.SegmentTargetsControls,
+		"":
+	default:
+		return derrors.Newf(
+			derrors.CodeInvalidConfig,
+			"hints.segment.targets must be %q, %q, or %q",
+			domain.SegmentTargetsWords, domain.SegmentTargetsPhrases, domain.SegmentTargetsControls,
+		)
+	}
+
+	switch c.Hints.CaptureScope {
+	case domain.CaptureScopeWindow, domain.CaptureScopeScreen, "":
+	default:
+		return derrors.Newf(
+			derrors.CodeInvalidConfig,
+			"hints.capture_scope must be %q or %q",
+			domain.CaptureScopeWindow, domain.CaptureScopeScreen,
+		)
+	}
+
+	switch c.Hints.LabelDirection {
+	case domain.LabelDirectionReverse, domain.LabelDirectionNormal, "":
+	default:
+		return derrors.Newf(
+			derrors.CodeInvalidConfig,
+			"hints.label_direction must be %q or %q",
+			domain.LabelDirectionReverse, domain.LabelDirectionNormal,
+		)
+	}
+
+	switch c.Hints.LabelAlternation {
+	case domain.LabelAlternationNone, domain.LabelAlternationHalves, "":
+	default:
+		return derrors.Newf(
+			derrors.CodeInvalidConfig,
+			"hints.label_alternation must be %q or %q",
+			domain.LabelAlternationNone, domain.LabelAlternationHalves,
+		)
+	}
+
+	return nil
+}
+
+func validateHintsVisionConfig(vision HintsVisionConfig) error {
+	if !vision.DetectText && !vision.DetectRectangles {
+		return derrors.New(
+			derrors.CodeInvalidConfig,
+			"hints.vision must enable detect_text or detect_rectangles",
+		)
+	}
+
+	if vision.RequestTimeoutMS <= 0 {
+		return derrors.New(
+			derrors.CodeInvalidConfig,
+			"hints.vision.request_timeout_ms must be greater than 0",
+		)
+	}
+
+	if vision.RectangleMaxCandidates <= 0 {
+		return derrors.New(
+			derrors.CodeInvalidConfig,
+			"hints.vision.rectangle_max_candidates must be greater than 0",
+		)
+	}
+
+	err := validateUnitFloat(
+		"hints.vision.minimum_confidence",
+		vision.MinimumConfidence,
+	)
+	if err != nil {
+		return err
+	}
+
+	err = validatePositiveUnitFloat(
+		"hints.vision.merge_iou_threshold",
+		vision.MergeIOUThreshold,
+	)
+	if err != nil {
+		return err
+	}
+
+	err = validateUnitFloat(
+		"hints.vision.rectangle_min_size",
+		vision.RectangleMinSize,
+	)
+	if err != nil {
+		return err
+	}
+
+	err = validatePositiveUnitFloat(
+		"hints.vision.button_min_confidence",
+		vision.ButtonMinConfidence,
+	)
+	if err != nil {
+		return err
+	}
+
+	err = validatePositiveUnitFloat(
+		"hints.vision.generic_clickable_min_confidence",
+		vision.GenericClickableMinConfidence,
+	)
+	if err != nil {
+		return err
+	}
+
+	if vision.RectangleMinAspect <= 0 || vision.RectangleMaxAspect <= 0 ||
+		vision.RectangleMinAspect > vision.RectangleMaxAspect {
+		return derrors.New(
+			derrors.CodeInvalidConfig,
+			"hints.vision rectangle aspect limits must be > 0 and min <= max",
+		)
+	}
+
+	if vision.ButtonMinAspect <= 0 || vision.ButtonMaxAspect <= 0 ||
+		vision.ButtonMinAspect > vision.ButtonMaxAspect {
+		return derrors.New(
+			derrors.CodeInvalidConfig,
+			"hints.vision button aspect limits must be > 0 and min <= max",
+		)
+	}
+
+	if vision.ButtonIconMaxSize <= 0 || vision.LinkMaxHeight <= 0 ||
+		vision.LinkMinWidth <= 0 || vision.ImageMinSize <= 0 ||
+		vision.CheckboxMaxSize <= 0 {
+		return derrors.New(
+			derrors.CodeInvalidConfig,
+			"hints.vision size thresholds must be greater than 0",
+		)
+	}
+
+	if vision.LinkMinAspect <= 0 {
+		return derrors.New(
+			derrors.CodeInvalidConfig,
+			"hints.vision.link_min_aspect must be greater than 0",
+		)
+	}
+
+	return nil
+}
+
+// validateHintsContourConfig checks the contour detector's numbers. Sizes
+// are positive, min/max pairs are ordered, and the Canny thresholds fit a
+// 0..255 luma gradient with low at or below high.
+func validateHintsContourConfig(contour HintsContourConfig) error {
+	if contour.RequestTimeoutMS <= 0 {
+		return derrors.New(
+			derrors.CodeInvalidConfig,
+			"hints.contour.request_timeout_ms must be greater than 0",
+		)
+	}
+
+	// Sobel |gx|+|gy| peaks at 6*255 on a 0..255 frame. The two kernels
+	// share three positive and three negative taps, each weighted twice.
+	const maxGradient = 255 * 6
+
+	if contour.EdgeLowThreshold <= 0 || contour.EdgeHighThreshold > maxGradient ||
+		contour.EdgeLowThreshold > contour.EdgeHighThreshold {
+		return derrors.Newf(
+			derrors.CodeInvalidConfig,
+			"hints.contour edge thresholds must be > 0, at most %d, and low <= high",
+			maxGradient,
+		)
+	}
+
+	if contour.MinTargetWidth <= 0 || contour.MaxTargetWidth <= 0 ||
+		contour.MinTargetWidth >= contour.MaxTargetWidth {
+		return derrors.New(
+			derrors.CodeInvalidConfig,
+			"hints.contour target width limits must be > 0 and min < max",
+		)
+	}
+
+	if contour.MinTargetHeight <= 0 || contour.MaxTargetHeight <= 0 ||
+		contour.MinTargetHeight >= contour.MaxTargetHeight {
+		return derrors.New(
+			derrors.CodeInvalidConfig,
+			"hints.contour target height limits must be > 0 and min < max",
+		)
+	}
+
+	if contour.FlatLineHeight <= 0 || contour.ContainerHeight <= 0 ||
+		contour.SameCenterSlack <= 0 || contour.SquareIconSize <= 0 ||
+		contour.SquareIconSlack <= 0 {
+		return derrors.New(
+			derrors.CodeInvalidConfig,
+			"hints.contour size thresholds must be greater than 0",
+		)
+	}
+
+	if contour.FlatLineHeight >= contour.ContainerHeight {
+		return derrors.New(
+			derrors.CodeInvalidConfig,
+			"hints.contour.flat_line_height must be less than container_height",
+		)
+	}
+
+	return nil
+}

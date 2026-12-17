@@ -1,0 +1,60 @@
+package grid
+
+import (
+	"image"
+	"testing"
+
+	"github.com/y3owk1n/neru/internal/domain"
+)
+
+func TestGenerateCellsWithRegions_Degenerate(t *testing.T) {
+	tests := []struct {
+		name     string
+		gridCols int
+		gridRows int
+	}{
+		{name: "zero rows", gridCols: 4, gridRows: 0},
+		{name: "zero cols", gridCols: 0, gridRows: 4},
+		{name: "both zero", gridCols: 0, gridRows: 0},
+		{name: "negative rows", gridCols: 4, gridRows: -1},
+		{name: "negative cols", gridCols: -1, gridRows: 4},
+		{name: "both negative", gridCols: -8, gridRows: -8},
+		{name: "absurdly large", gridCols: MaxGridCols * 100, gridRows: MaxGridRows * 100},
+	}
+
+	chars := []rune("abcdefghijklmnopqrstuvwxyz")
+	bounds := image.Rect(0, 0, 1920, 1080)
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			cells := generateCellsWithRegions(
+				chars, chars, chars,
+				gridPlan{
+					dimensions: domain.GridDimensions{
+						Rows: testCase.gridRows,
+						Cols: testCase.gridCols,
+					},
+					region:      domain.GridDimensions{Rows: 1, Cols: len(chars)},
+					labelLength: LabelLength2,
+					regionCount: len(chars),
+				},
+				bounds,
+				10, 10, 0, 0,
+			)
+
+			// The clamp promises no more cells than the clamped grid holds and no nil
+			// cells. The exact count isn't tested.
+			if len(cells) > MaxGridCols*MaxGridRows {
+				t.Errorf("returned %d cells, more than the clamped maximum", len(cells))
+			}
+
+			for i, cell := range cells {
+				if cell == nil {
+					t.Errorf("cell %d is nil", i)
+
+					break
+				}
+			}
+		})
+	}
+}

@@ -1,0 +1,114 @@
+//go:build windows
+
+package windows
+
+import (
+	"sync"
+
+	"go.uber.org/zap"
+
+	winplatform "github.com/y3owk1n/neru/internal/adapter/platform/windows"
+	"github.com/y3owk1n/neru/internal/derrors"
+	"github.com/y3owk1n/neru/internal/ports"
+)
+
+// Manager registers global hotkeys and dispatches their callbacks.
+type Manager struct {
+	nativeIDs map[ports.HotkeyID]int
+	logger    *zap.Logger
+	nextID    ports.HotkeyID
+	registry  *winplatform.HotkeyRegistry
+	mu        sync.RWMutex
+}
+
+// NewManager creates a hotkey manager.
+func NewManager(logger *zap.Logger) *Manager {
+	if logger == nil {
+		logger = zap.NewNop()
+	}
+
+	registry, err := winplatform.GlobalHotkeyRegistry()
+	if err != nil {
+		logger.Warn("Failed to initialize Windows hotkey registry", zap.Error(err))
+	} else if registry != nil {
+		registry.SetHotkeyRegistryLogger(logger)
+	}
+
+	return &Manager{
+		nativeIDs: make(map[ports.HotkeyID]int),
+		logger:    logger.Named("hotkeys"),
+		nextID:    1,
+		registry:  registry,
+	}
+}
+
+// Register adds a new global hotkey that fires callback once per press.
+func (m *Manager) Register(
+	keyString string,
+	callback ports.HotkeyCallback,
+) (ports.HotkeyID, error) {
+	return m.RegisterWithRelease(keyString, callback, nil)
+}
+
+// RegisterHotKey reports only the press, so the registry polls for the
+// release (HotkeyRegistry.RegisterWithRelease). The binder finds this by type
+// assertion, so this check catches signature drift at compile time.
+var _ ports.HotkeyReleaseRegistrar = (*Manager)(nil)
+
+// RegisterWithRelease adds a global hotkey with press and optional release
+// callbacks. A held chord gives one press and one release.
+func (m *Manager) RegisterWithRelease(
+	keyString string,
+	pressCallback ports.HotkeyCallback,
+	releaseCallback ports.HotkeyCallback,
+) (ports.HotkeyID, error) {
+	if m.registry == nil {
+		return 0, derrors.New(
+			derrors.CodeHotkeyRegisterFailed,
+			"Windows hotkey registry is unavailable",
+		)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	hotkeyID := m.nextID
+	m.nextID++
+
+	nativeID, err := m.registry.RegisterWithRelease(keyString, pressCallback, releaseCallback)
+	if err != nil {
+		return 0, derrors.Wrap(err, derrors.CodeHotkeyRegisterFailed, "failed to register hotkey")
+	}
+
+	m.nativeIDs[hotkeyID] = nativeID
+
+	return hotkeyID, nil
+}
+
+// Unregister removes a previously registered hotkey by its ID.
+func (m *Manager) Unregister(hotkeyID ports.HotkeyID) {
+	m.mu.Lock()
+	nativeID := m.nativeIDs[hotkeyID]
+	delete(m.nativeIDs, hotkeyID)
+	m.mu.Unlock()
+
+	if m.registry != nil && nativeID != 0 {
+		m.registry.Unregister(nativeID)
+	}
+}
+
+// UnregisterAll removes all currently registered hotkeys.
+func (m *Manager) UnregisterAll() {
+	if m.registry != nil {
+		m.registry.UnregisterAll()
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.nativeIDs = make(map[ports.HotkeyID]int)
+}
+
+// SetGlobalManager does nothing on Windows. The native hotkey registry
+// dispatches callbacks directly.
+func SetGlobalManager(_ *Manager) {}

@@ -1,0 +1,73 @@
+package ipcctrl_test
+
+import (
+	"context"
+	"testing"
+
+	"go.uber.org/zap"
+
+	"github.com/y3owk1n/neru/internal/adapter/ipc"
+	"github.com/y3owk1n/neru/internal/app/ipcctrl"
+	"github.com/y3owk1n/neru/internal/config"
+	"github.com/y3owk1n/neru/internal/config/loader"
+	"github.com/y3owk1n/neru/internal/domain"
+	"github.com/y3owk1n/neru/internal/domain/state"
+)
+
+func TestIPCControllerInfoDeps_ZeroValue(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.DefaultConfig()
+	logger := zap.NewNop()
+
+	controller := ipcctrl.New(ipcctrl.Deps{
+		ConfigService: loader.NewService(cfg, "", logger, nil),
+		AppState:      state.NewAppState(),
+		Config:        cfg,
+		Logger:        logger,
+		// Modes, services, System, EventTap, IPCServer, ReloadConfig and
+		// SetConfigField are omitted on purpose.
+	})
+
+	handlers := controller.Handlers
+
+	for _, action := range []string{
+		domain.CommandStatus,
+		domain.CommandConfig,
+		domain.CommandHealth,
+		domain.CommandReloadConfig,
+		domain.CommandConfigSet,
+		domain.CommandQueryDisplays,
+		domain.CommandQueryCursor,
+		domain.CommandQueryWindow,
+		domain.CommandQueryApp,
+	} {
+		if handlers[action] == nil {
+			t.Errorf("New() registered no handler for %q", action)
+		}
+	}
+
+	// A command needing an absent dependency reports it without panicking.
+	resp := handlers[domain.CommandReloadConfig](context.Background(), ipc.Command{
+		Action: domain.CommandReloadConfig,
+	})
+	if resp.Success {
+		t.Error("reload_config succeeded with no ReloadConfig callback wired")
+	}
+
+	// A query with no action service wired says so.
+	resp = handlers[domain.CommandQueryCursor](context.Background(), ipc.Command{
+		Action: domain.CommandQueryCursor,
+	})
+	if resp.Success {
+		t.Error("query cursor succeeded with no action service wired")
+	}
+
+	// A command needing only supplied deps still works.
+	resp = handlers[domain.CommandStatus](context.Background(), ipc.Command{
+		Action: domain.CommandStatus,
+	})
+	if !resp.Success {
+		t.Errorf("status failed with a minimally-wired handler: %s", resp.Message)
+	}
+}

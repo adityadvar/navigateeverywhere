@@ -1,0 +1,98 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+
+	"github.com/y3owk1n/neru/configs"
+	"github.com/y3owk1n/neru/internal/derrors"
+)
+
+// linuxHotkeysBlock matches the default [hotkeys] section in
+// default-config.toml. Linux gets it commented out to spare terminal shortcuts.
+const linuxHotkeysBlock = `[hotkeys]
+"Primary+Shift+Space" = "hints"
+"Primary+Shift+G" = "grid"
+"Primary+Shift+C" = "recursive_grid"
+"Primary+Shift+B" = "bisect"
+"Primary+Shift+S" = "scroll"`
+
+const linuxHotkeysBlockComment = `# Global hotkeys are disabled by default on Linux to avoid conflicts with
+# terminal and application shortcuts (e.g. Ctrl+Shift+C / copy).
+# Uncomment to enable, or bind \` + "`neru <mode>`" + ` in your DE/WM.
+# [hotkeys]
+# "Primary+Shift+Space" = "hints"
+# "Primary+Shift+G" = "grid"
+# "Primary+Shift+C" = "recursive_grid"
+# "Primary+Shift+B" = "bisect"
+# "Primary+Shift+S" = "scroll"`
+
+// WriteDefaultConfig writes the default config to cfgPath. It fails if the
+// file exists and force is false. A non-empty schemaURL becomes a #:schema
+// first line for Taplo and Even Better TOML.
+func WriteDefaultConfig(cfgPath string, force bool, schemaURL string) error {
+	_, statErr := os.Stat(cfgPath)
+	if statErr == nil && !force {
+		return derrors.Newf(
+			derrors.CodeInvalidInput,
+			"config file already exists at %s",
+			cfgPath,
+		)
+	}
+
+	if statErr != nil && !os.IsNotExist(statErr) {
+		return derrors.Wrap(statErr, derrors.CodeConfigIOFailed, "failed to check config file")
+	}
+
+	mkdirErr := os.MkdirAll(filepath.Dir(cfgPath), DefaultDirPerms)
+	if mkdirErr != nil {
+		return derrors.Wrap(
+			mkdirErr,
+			derrors.CodeConfigIOFailed,
+			"failed to create config directory",
+		)
+	}
+
+	content := platformDefaultConfig()
+	if schemaURL != "" {
+		content = append([]byte("#:schema "+schemaURL+"\n"), content...)
+	}
+
+	writeErr := os.WriteFile(cfgPath, content, DefaultFilePerms)
+	if writeErr != nil {
+		return derrors.Wrap(writeErr, derrors.CodeConfigIOFailed, "failed to write config file")
+	}
+
+	return nil
+}
+
+// platformDefaultConfig returns the embedded default config, with the hotkeys
+// commented out on Linux.
+func platformDefaultConfig() []byte {
+	content := string(configs.DefaultConfig)
+
+	if runtime.GOOS == "linux" {
+		content = strings.ReplaceAll(content,
+			linuxHotkeysBlock,
+			linuxHotkeysBlockComment,
+		)
+	}
+
+	return []byte(content)
+}
+
+// DefaultConfigPath returns the default configuration file path.
+func DefaultConfigPath() (string, error) {
+	configDir, err := DefaultConfigDir()
+	if err != nil {
+		return "", derrors.Wrap(
+			err,
+			derrors.CodeConfigIOFailed,
+			"failed to determine config directory",
+		)
+	}
+
+	return filepath.Join(configDir, "config.toml"), nil
+}

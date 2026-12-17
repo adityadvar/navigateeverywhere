@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+"http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+
+	<key>CFBundleDisplayName</key>
+	<string>Neru</string>
+
+	<key>CFBundleIconFile</key>
+	<string>icon</string>
+
+	<key>CFBundleExecutable</key>
+	<string>neru</string>
+
+	<key>CFBundleIdentifier</key>
+	<string>com.y3owk1n.neru</string>
+
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+
+	<key>CFBundleName</key>
+	<string>Neru</string>
+
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+
+	<key>CFBundleVersion</key>
+	<string>BUNDLE_VERSION</string>
+
+	<key>CFBundleShortVersionString</key>
+	<string>SHORT_VERSION</string>
+
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+
+	<key>NeruBuildID</key>
+	<string>BUILD_ID</string>
+
+	<key>NSHighResolutionCapable</key>
+	<true/>
+
+	<key>LSUIElement</key>
+	<true/>
+
+	<key>NSAccessibilityUsageDescription</key>
+	<string>Neru needs Accessibility access to inspect and interact with user interface elements for keyboard-driven navigation.</string>
+
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>Neru may capture screen content for vision-based element detection to enhance navigation accuracy.</string>
+</dict>
+</plist>

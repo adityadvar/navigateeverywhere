@@ -1,0 +1,290 @@
+//go:build linux
+
+package linux
+
+import (
+	"sync"
+	"time"
+
+	"go.uber.org/zap"
+
+	eventtaplinux "github.com/y3owk1n/neru/internal/adapter/eventtap/linux"
+	"github.com/y3owk1n/neru/internal/adapter/platform"
+	"github.com/y3owk1n/neru/internal/derrors"
+	"github.com/y3owk1n/neru/internal/ports"
+)
+
+const waylandStopTimeout = 3 * time.Second
+
+// hotkeyCallbacks fire once on chord down (press) and once on key up
+// (release, nil for Register).
+type hotkeyCallbacks struct {
+	press   ports.HotkeyCallback
+	release ports.HotkeyCallback
+}
+
+// waylandListener is the part of the evdev hotkey listener the manager uses,
+// an interface so tests can run without a keyboard.
+type waylandListener interface {
+	SetBinding(chord string, press, release func())
+	ClearBindings()
+	Start() error
+	IsRunning() bool
+	StopWithTimeout(timeout time.Duration) bool
+}
+
+// Manager registers global hotkeys and dispatches their callbacks.
+type Manager struct {
+	callbacks map[ports.HotkeyID]hotkeyCallbacks
+	keys      map[ports.HotkeyID]string
+	logger    *zap.Logger
+	rawLogger *zap.Logger
+	nextID    ports.HotkeyID
+	backend   platform.LinuxBackend
+	mu        sync.RWMutex
+
+	// waylandHotkeys matches chords on the evdev proxy, since Wayland has no
+	// global hotkey API.
+	waylandHotkeys waylandListener
+	waylandStarted bool
+	// waylandUnsupportedLogged limits the CodeNotSupported warning to once.
+	waylandUnsupportedLogged bool
+}
+
+// NewManager creates a hotkey manager.
+func NewManager(logger *zap.Logger) *Manager {
+	if logger == nil {
+		logger = zap.NewNop()
+	}
+
+	mgr := &Manager{
+		callbacks: make(map[ports.HotkeyID]hotkeyCallbacks),
+		keys:      make(map[ports.HotkeyID]string),
+		logger:    logger.Named("hotkeys"),
+		rawLogger: logger,
+		nextID:    1,
+		backend:   platformBackend(),
+	}
+
+	if mgr.backend.IsWayland() {
+		mgr.waylandHotkeys = eventtaplinux.NewGlobalHotkeyListener(logger)
+	}
+
+	return mgr
+}
+
+// Register adds a new global hotkey that fires callback once per press.
+func (m *Manager) Register(
+	keyString string,
+	callback ports.HotkeyCallback,
+) (ports.HotkeyID, error) {
+	return m.RegisterWithRelease(keyString, callback, nil)
+}
+
+// Both backends see key up (evdev reads every release, XGrabKey delivers
+// KeyRelease). The binder type-asserts this, so check it at compile time.
+var _ ports.HotkeyReleaseRegistrar = (*Manager)(nil)
+
+// RegisterWithRelease adds a global hotkey with press and optional release
+// callbacks. A held chord gives one press and one release, repeats fire
+// nothing.
+func (m *Manager) RegisterWithRelease(
+	keyString string,
+	pressCallback ports.HotkeyCallback,
+	releaseCallback ports.HotkeyCallback,
+) (ports.HotkeyID, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	hotkeyID := m.nextID
+	m.nextID++
+	m.callbacks[hotkeyID] = hotkeyCallbacks{press: pressCallback, release: releaseCallback}
+	m.keys[hotkeyID] = keyString
+
+	switch m.backend {
+	case platform.BackendX11:
+		err := m.registerX11Hotkey(hotkeyID, keyString)
+		if err != nil {
+			delete(m.callbacks, hotkeyID)
+			delete(m.keys, hotkeyID)
+
+			return 0, err
+		}
+	case platform.BackendWaylandWlroots, platform.BackendWaylandKDE, platform.BackendWaylandCOSMIC,
+		platform.BackendWaylandGNOME, platform.BackendWaylandOther:
+		m.rebuildWaylandBindings()
+		m.ensureWaylandStarted()
+	case platform.BackendUnknown:
+		m.logger.Debug(
+			"Registering hotkey in Linux manager",
+			zap.String("key", keyString),
+			zap.String("backend", m.backend.String()),
+		)
+	default:
+		m.logger.Debug(
+			"Registering hotkey in Linux manager",
+			zap.String("key", keyString),
+			zap.String("backend", m.backend.String()),
+		)
+	}
+
+	return hotkeyID, nil
+}
+
+// Unregister removes a previously registered hotkey by its ID.
+func (m *Manager) Unregister(hotkeyID ports.HotkeyID) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.backend == platform.BackendX11 {
+		m.unregisterX11Hotkey(hotkeyID)
+	}
+
+	delete(m.callbacks, hotkeyID)
+	delete(m.keys, hotkeyID)
+
+	if m.backend.IsWayland() {
+		m.rebuildWaylandBindings()
+
+		if len(m.callbacks) == 0 {
+			m.stopWayland()
+		}
+	}
+}
+
+// UnregisterAll removes all currently registered hotkeys.
+func (m *Manager) UnregisterAll() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.backend == platform.BackendX11 {
+		m.unregisterAllX11Hotkeys()
+	}
+
+	m.callbacks = make(map[ports.HotkeyID]hotkeyCallbacks)
+	m.keys = make(map[ports.HotkeyID]string)
+
+	if m.backend.IsWayland() {
+		m.stopWayland()
+	}
+}
+
+// The sleep/resume handler and liveness watcher type-assert this, so check it
+// at compile time.
+var _ ports.HotkeyHealthReporter = (*Manager)(nil)
+
+// HealthCheck reports whether the global hotkey listener is healthy. Always
+// true on X11. A running listener with no keyboards is healthy, since hotplug
+// adds them later. On false, callers register the hotkeys again.
+func (m *Manager) HealthCheck() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	if !m.backend.IsWayland() {
+		return true
+	}
+
+	if m.waylandHotkeys == nil {
+		return true
+	}
+
+	if len(m.callbacks) == 0 {
+		return true
+	}
+
+	if !m.waylandStarted {
+		return false
+	}
+
+	return m.waylandHotkeys.IsRunning()
+}
+
+// rebuildWaylandBindings syncs the evdev listener with the registered
+// hotkeys. Caller must hold m.mu.
+func (m *Manager) rebuildWaylandBindings() {
+	if m.waylandHotkeys == nil {
+		return
+	}
+
+	m.waylandHotkeys.ClearBindings()
+
+	for id, key := range m.keys {
+		callbacks := m.callbacks[id]
+		m.waylandHotkeys.SetBinding(key, callbacks.press, callbacks.release)
+	}
+}
+
+// ensureWaylandStarted starts the evdev listener on first registration.
+// Caller must hold m.mu.
+func (m *Manager) ensureWaylandStarted() {
+	if m.waylandHotkeys == nil {
+		return
+	}
+
+	if m.waylandStarted {
+		if m.waylandHotkeys.IsRunning() {
+			return
+		}
+
+		m.waylandStarted = false
+	}
+
+	err := m.waylandHotkeys.Start()
+	if err != nil {
+		m.logWaylandStartFailure(err)
+
+		return
+	}
+
+	m.waylandStarted = true
+
+	m.logger.Info("Wayland global hotkeys enabled via evdev; config keybindings are active")
+}
+
+// logWaylandStartFailure logs a failed Start with advice. Caller must hold
+// m.mu. CodeNotSupported (no cgo) warns once. Other failures mean
+// `/dev/input` is unreadable and warn per attempt.
+func (m *Manager) logWaylandStartFailure(err error) {
+	if derrors.IsNotSupported(err) {
+		if m.waylandUnsupportedLogged {
+			return
+		}
+
+		m.waylandUnsupportedLogged = true
+
+		m.logger.Warn(
+			"Wayland global hotkeys unavailable: this build has no evdev support "+
+				"(built without cgo). Bind `neru <mode>` in your compositor instead, "+
+				"or use a cgo-enabled build",
+			zap.Error(err),
+		)
+
+		return
+	}
+
+	m.logger.Warn(
+		"Wayland global hotkeys unavailable; grant read access to /dev/input "+
+			"(add your user to the `input` group) or bind `neru <mode>` in your compositor instead",
+		zap.Error(err),
+	)
+}
+
+func (m *Manager) stopWayland() {
+	if m.waylandHotkeys == nil || !m.waylandStarted {
+		return
+	}
+
+	if !m.waylandHotkeys.StopWithTimeout(waylandStopTimeout) {
+		m.logger.Warn("Replacing stuck evdev hotkey listener with fresh instance")
+		m.waylandHotkeys = eventtaplinux.NewGlobalHotkeyListener(m.rawLogger)
+	}
+
+	m.waylandStarted = false
+}
+
+// SetGlobalManager does nothing on Linux.
+func SetGlobalManager(_ *Manager) {}
+
+func platformBackend() platform.LinuxBackend {
+	return platform.DetectLinuxBackend()
+}

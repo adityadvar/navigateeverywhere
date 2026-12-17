@@ -1,0 +1,14 @@
+//go:build windows
+
+package windows
+
+import "math"
+
+// Window pixels are physical, so config sizes (fonts, paddings, line widths,
+// radii) are multiplied by the monitor scale (winplatform.OverlayWindow.Scale).
+// Positions and bounds are already physical.
+
+// scaledInt is size at scale, rounded to a pixel.
+func scaledInt(size int, scale float64) int {
+	return int(math.Round(float64(size) * scale))
+}

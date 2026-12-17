@@ -1,0 +1,134 @@
+package app_test
+
+import (
+	"context"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/y3owk1n/neru/internal/adapter/ipc"
+	"github.com/y3owk1n/neru/internal/domain"
+)
+
+func TestSimulation_AccessibilityLoss(t *testing.T) {
+	sim := newSimHarness(t, simConfig(), nil)
+
+	sim.pressHotkey(gridHotkey)
+	sim.waitMode(domain.ModeGrid)
+
+	sim.accessibility.denied.Store(true)
+	sim.app.CheckLiveness()
+	sim.app.CheckLiveness()
+
+	sim.waitMode(domain.ModeIdle)
+
+	if got := sim.accessibility.notified(); len(got) != 1 {
+		t.Fatalf("notifications = %q after losing the permission, want exactly one", got)
+	}
+
+	// While the permission is gone a refresh registers nothing, since the hotkey
+	// tap can't be created.
+	sim.app.HandleCommand(context.Background(), ipc.Command{Action: domain.CommandStop})
+	sim.app.HandleCommand(context.Background(), ipc.Command{Action: domain.CommandStart})
+
+	if got := sim.hotkeys.registered(); got != 0 {
+		t.Fatalf("registered = %d without the permission, want 0", got)
+	}
+
+	sim.accessibility.denied.Store(false)
+	sim.app.CheckLiveness()
+
+	want := len(simConfig().Hotkeys.Bindings)
+	sim.waitFor("every hotkey registered again", func() bool {
+		return sim.hotkeys.registered() == want
+	})
+}
+
+func TestSimulation_QuickPermissionReturn(t *testing.T) {
+	sim := newSimHarness(t, simConfig(), nil)
+
+	sim.accessibility.denied.Store(true)
+	sim.app.HandleCommand(context.Background(), ipc.Command{Action: domain.CommandStop})
+	sim.app.HandleCommand(context.Background(), ipc.Command{Action: domain.CommandStart})
+	sim.accessibility.denied.Store(false)
+	sim.tap.permissionReturns.Add(1)
+
+	if got := sim.hotkeys.registered(); got != 0 {
+		t.Fatalf("registered = %d after the refused refresh, want 0", got)
+	}
+
+	sim.app.CheckLiveness()
+
+	want := len(simConfig().Hotkeys.Bindings)
+	sim.waitFor("every hotkey registered again", func() bool {
+		return sim.hotkeys.registered() == want
+	})
+}
+
+// TestSimulation_HotkeyListenerRestart stops the listener while hotkeys are
+// up, as the Wayland evdev listener does when its devices go away.
+func TestSimulation_HotkeyListenerRestart(t *testing.T) {
+	tests := []struct {
+		name         string
+		modeOpen     bool
+		wantRegister bool
+	}{
+		{name: "idle", modeOpen: false, wantRegister: true},
+		{name: "mode open", modeOpen: true, wantRegister: false},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			sim := newSimHarness(t, simConfig(), nil)
+
+			if test.modeOpen {
+				sim.pressHotkey(gridHotkey)
+				sim.waitMode(domain.ModeGrid)
+			}
+
+			sim.hotkeys.setListenerDown(true)
+			before := sim.hotkeys.registrationCount()
+
+			sim.app.CheckLiveness()
+
+			if test.wantRegister {
+				sim.waitFor("the hotkeys registered again", func() bool {
+					return sim.hotkeys.registrationCount() > before
+				})
+
+				return
+			}
+
+			sim.neverMode(domain.ModeIdle, 250*time.Millisecond)
+
+			if got := sim.hotkeys.registrationCount() - before; got != 0 {
+				t.Errorf("%d registrations with a mode open, want none", got)
+			}
+		})
+	}
+}
+
+func TestSimulation_HotkeyListenerBackoff(t *testing.T) {
+	sim := newSimHarness(t, simConfig(), nil)
+	sim.hotkeys.setListenerDown(true)
+
+	// Hotkeys count as registered after the last parallel chord. A check before
+	// that would reset the backoff. Wait for health to report them.
+	start := sim.hotkeys.registrationCount()
+	chords := sim.hotkeys.registered()
+	registeredAgain := fmt.Sprintf("%d registered, but the hotkey listener is not running", chords)
+
+	for attempt := 1; attempt <= 2; attempt++ {
+		sim.app.CheckLiveness()
+
+		want := start + attempt*chords
+		sim.waitFor("the hotkeys registered again", func() bool {
+			return sim.hotkeys.registrationCount() == want && sim.hotkeysHealth() == registeredAgain
+		})
+	}
+
+	sim.app.CheckLiveness()
+	sim.never(250*time.Millisecond, "a registration on the skipped third check", func() bool {
+		return sim.hotkeys.registrationCount() > start+2*chords
+	})
+}

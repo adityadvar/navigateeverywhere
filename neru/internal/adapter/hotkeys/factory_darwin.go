@@ -1,0 +1,19 @@
+//go:build darwin
+
+package hotkeys
+
+import (
+	"go.uber.org/zap"
+
+	"github.com/y3owk1n/neru/internal/adapter/hotkeys/darwin"
+	"github.com/y3owk1n/neru/internal/ports"
+)
+
+// NewManager returns the platform hotkey manager and registers it as the
+// global one, which the macOS native callback needs.
+func NewManager(logger *zap.Logger) ports.HotkeyPort {
+	manager := darwin.NewManager(logger)
+	darwin.SetGlobalManager(manager)
+
+	return manager
+}

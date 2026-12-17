@@ -1,0 +1,58 @@
+package buildinfo
+
+import "strings"
+
+const docsVersionSegments = 3
+
+// DocsURL returns the documentation URL for a given path and version.
+func DocsURL(path, version string) string {
+	return "https://github.com/y3owk1n/neru/blob/" + Ref(version) + "/" + path
+}
+
+// RawURL returns the raw file URL for a path and version, from the same tree
+// as DocsURL.
+func RawURL(path, version string) string {
+	return "https://raw.githubusercontent.com/y3owk1n/neru/" + Ref(version) + "/" + path
+}
+
+// Ref returns the git ref a version's links use, its release tag or main.
+func Ref(version string) string {
+	tag := extractDocsTag(version)
+	if tag == "" {
+		return "main"
+	}
+
+	return tag
+}
+
+func extractDocsTag(version string) string {
+	if !strings.HasPrefix(version, "v") {
+		return ""
+	}
+
+	// A build past its tag (v1.2.3-4-gabcdef) links to main, since the tag may
+	// lack docs it links to.
+	version = strings.TrimSuffix(version, "-dirty")
+	if strings.Contains(version, "-") {
+		return ""
+	}
+
+	parts := strings.Split(version[1:], ".")
+	if len(parts) != docsVersionSegments {
+		return ""
+	}
+
+	for _, part := range parts {
+		if part == "" {
+			return ""
+		}
+
+		for _, ch := range part {
+			if ch < '0' || ch > '9' {
+				return ""
+			}
+		}
+	}
+
+	return version
+}

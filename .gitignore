@@ -1,0 +1,16 @@
+/build/
+/navigate.override.toml
+.DS_Store
+# Legacy personal checkout profile. Team builds use config/navigate.toml.
+/navigate.toml
+# Only vendor the Neru source and resources used by this build.
+/neru/*
+!/neru/internal/
+!/neru/client/
+!/neru/cmd/
+!/neru/configs/
+!/neru/resources/
+!/neru/go.mod
+!/neru/go.sum
+!/neru/LICENSE
+/neru/**/CLAUDE.md

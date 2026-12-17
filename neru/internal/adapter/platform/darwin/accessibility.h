@@ -1,0 +1,360 @@
+//
+//  accessibility.h
+//  Neru
+//
+//  Copyright © 2025 Neru. All rights reserved.
+//
+
+#ifndef ACCESSIBILITY_H
+#define ACCESSIBILITY_H
+
+#import <ApplicationServices/ApplicationServices.h>
+#import <Foundation/Foundation.h>
+
+// OWNERSHIP RULE. Every AXUIElementRef handed to Go through this header is +1
+// retained and Go-owned. Balance it exactly once with NeruReleaseElement
+// (Element.Release()/ReleaseAll in Go). Functions that only borrow a passed-in
+// ref must not touch its refcount. ARC doesn't manage AX/CF refs, so a dropped
+// ref leaks. See docs/contributing/objective-c.md, "Memory Management".
+
+#pragma mark - Element Information
+
+/// Structure containing information about an accessibility element
+typedef struct {
+	CGPoint position;          ///< Element position
+	CGSize size;               ///< Element size
+	char *title;               ///< Element title
+	char *description;         ///< Element description
+	char *value;               ///< Element value
+	char *identifier;          ///< Element identifier (for widget detection)
+	char *role;                ///< Element role
+	char *subrole;             ///< Element subrole
+	char *roleDescription;     ///< Element role description
+	bool isEnabled;            ///< Whether element is enabled
+	bool hasEnabledAttribute;  ///< Whether element supports AXEnabled attribute
+	bool isFocused;            ///< Whether element is focused
+	int pid;                   ///< Process identifier
+	bool isHidden;             ///< Whether element is AX-hidden (CSS visibility:hidden etc.)
+	bool isVisible;            ///< Whether element is AX-visible (default true when unsupported)
+} ElementInfo;
+
+#pragma mark - Permission Functions
+
+/// Check if accessibility permissions are granted
+/// @return 1 if permissions are granted, 0 otherwise
+int NeruCheckAccessibilityPermissions(void);
+
+/// Request accessibility permissions from macOS
+/// @return 1 if permissions are granted after the request, 0 otherwise
+int NeruRequestAccessibilityPermissions(void);
+
+#pragma mark - Application Functions
+
+/// Detect browser engine type by inspecting the app bundle's frameworks
+/// @param bundle_id Bundle identifier
+/// @return "electron", "chromium", "firefox", "webkit", or NULL if unknown
+char *NeruDetectBundleType(const char *bundle_id);
+
+/// Get currently focused application
+/// @return Focused application reference
+void *NeruGetFocusedApplication(void);
+
+/// Get application by process identifier
+/// @param pid Process identifier
+/// @return Application reference
+void *NeruGetApplicationByPID(int pid);
+
+/// Get application by bundle identifier
+/// @param bundle_id Bundle identifier
+/// @return Application reference
+void *NeruGetApplicationByBundleId(const char *bundle_id);
+
+/// Get menu bar of an application
+/// @param app Application reference
+/// @return Menu bar reference
+void *NeruGetMenuBar(void *app);
+
+#pragma mark - Element Functions
+
+/// Get information about an element
+/// @param element Element reference
+/// @return Element information structure
+ElementInfo *NeruGetElementInfo(void *element);
+
+/// Free element information structure
+/// @param info Element information structure
+void NeruFreeElementInfo(ElementInfo *info);
+
+/// Get child elements
+/// @param element Element reference
+/// @param count Output parameter for number of children
+/// @return Array of child element references
+void **NeruGetChildren(void *element, int *count);
+
+/// Get visible rows of an element
+/// @param element Element reference
+/// @param count Output parameter for number of rows
+/// @return Array of row element references
+void **NeruGetVisibleRows(void *element, int *count);
+
+/// Get the children of an element that are on screen
+/// @param element Element reference
+/// @param count Output parameter for number of children
+/// @return Array of child element references
+void **NeruGetVisibleChildren(void *element, int *count);
+
+/// Get center point of an element
+/// @param element Element reference
+/// @param outPoint Output parameter for center point
+/// @return 1 on success, 0 on failure
+int NeruGetElementCenter(void *element, CGPoint *outPoint);
+
+#pragma mark - Mouse Functions
+
+/// Post a single mouse move event, attributing drags to a specific button
+/// @param position Target position
+/// @param eventType CGEvent type (kCGEventMouseMoved or a *MouseDragged type)
+/// @param button Button the drag belongs to, ignored for kCGEventMouseMoved
+void NeruPostMouseMoveEventWithButton(CGPoint position, CGEventType eventType, CGMouseButton button);
+
+/// Check if element has click action
+/// @param element Element reference
+/// @param skipVisCheck If true, skip the expensive hit-test visibility check
+/// @param preHidden Pre-fetched AXHidden value (from ElementInfo)
+/// @param preVisible Pre-fetched AXVisible value (from ElementInfo)
+/// @param preEnabled Pre-fetched AXEnabled value (from ElementInfo)
+/// @param hasEnabledAttr Whether AXEnabled attribute exists on this element
+/// @param preRole Pre-fetched AXRole value (from ElementInfo, caller retains)
+/// @param preIsWidget Pre-computed widget flag (from ElementInfo identifier)
+/// @param centerX Pre-computed center X (from ElementInfo position + size)
+/// @param centerY Pre-computed center Y (from ElementInfo position + size)
+/// @return 1 if element is clickable, 0 otherwise
+int NeruHasClickAction(
+    void *element, bool skipVisCheck, bool preHidden, bool preVisible, bool preEnabled, bool hasEnabledAttr,
+    const char *preRole, bool preIsWidget, double centerX, double centerY);
+
+/// Fast visibility check using a pre-computed center point (avoids redundant AX position fetch)
+/// @param element Element reference
+/// @param center Pre-computed center point (from ElementInfo, already fetched during tree building)
+/// @return 1 if element or one of its descendants is hit-test visible at the given point, 0 otherwise
+int NeruIsElementVisibleAtPoint(void *element, CGPoint center);
+
+/// Set focus to element
+/// @param element Element reference
+/// @return 1 on success, 0 on failure
+int NeruSetFocus(void *element);
+
+/// Get element attribute value
+/// @param element Element reference
+/// @param attribute Attribute name
+/// @return Attribute value string
+char *NeruGetElementAttribute(void *element, const char *attribute);
+
+/// Free string allocated by NeruGetElementAttribute
+/// @param str String to free
+void NeruFreeString(char *str);
+
+/// Release element reference
+/// @param element Element reference
+void NeruReleaseElement(void *element);
+
+/// Retain element reference
+/// @param element Element reference
+void NeruRetainElement(void *element);
+
+/// Get element hash
+/// @param element Element reference
+/// @return Element hash value
+unsigned long NeruGetElementHash(void *element);
+
+/// Check if two elements are equal
+/// @param element1 First element reference
+/// @param element2 Second element reference
+/// @return 1 if equal, 0 otherwise
+int NeruAreElementsEqual(void *element1, void *element2);
+
+#pragma mark - Window Functions
+
+/// Get the focused window plus AXPopover windows of the focused application
+/// @param count Output parameter for number of returned windows
+/// @return Array of retained window references. Caller frees the array and releases refs.
+void **NeruGetFrontmostAndPopoverWindows(int *count);
+
+/// Get frontmost window
+/// @return Frontmost window reference
+void *NeruGetFrontmostWindow(void);
+
+/// Get the frame (position + size) of the focused window
+/// @return Window frame rectangle, or CGRectZero if no window is found
+CGRect NeruGetFocusedWindowFrame(void);
+
+/// Get application name
+/// @param app Application reference
+/// @return Application name string
+char *NeruGetApplicationName(void *app);
+
+/// Get bundle identifier
+/// @param app Application reference
+/// @return Bundle identifier string
+char *NeruGetBundleIdentifier(void *app);
+
+/// Get bundle identifier from PID directly (avoids creating an AX element ref)
+/// @param pid Process identifier
+/// @return Bundle identifier string, or NULL if not found
+char *NeruGetBundleIDForPID(int pid);
+
+/// Set application attribute
+/// @param pid Process identifier
+/// @param attribute Attribute name
+/// @param value Attribute value
+/// @return 1 on success, 0 on failure
+int NeruSetApplicationAttribute(int pid, const char *attribute, int value);
+
+#pragma mark - Scroll Functions
+
+/// Get scroll bounds of element
+/// @param element Element reference
+/// @return Scroll bounds rectangle
+CGRect NeruGetScrollBounds(void *element);
+
+/// Scroll at a specific point
+/// @param pos The point at which to post the scroll event
+/// @param deltaX Horizontal scroll amount
+/// @param deltaY Vertical scroll amount
+/// @param flags CGEventFlags for modifier keys (0 for none)
+/// @return 1 on success, 0 on failure
+int NeruScrollAtPoint(CGPoint pos, int deltaX, int deltaY, CGEventFlags flags);
+
+#pragma mark - Mouse Action Functions
+
+/// Advance a button's click count. A click within intervalMs and a few points
+/// of the button's last one continues its sequence, else a new one starts at 1.
+/// @param button Mouse button clicked
+/// @param position Click position
+/// @param nowMs Click time in milliseconds
+/// @param intervalMs Longest gap that still counts as a multi-click
+/// @return The click count to put on the click's events
+int NeruNextClickCount(CGMouseButton button, CGPoint position, long long nowMs, double intervalMs);
+
+/// Perform left click at position
+/// @param position Target position
+/// @param flags CGEventFlags for modifier keys (0 for none)
+/// @return 1 on success, 0 on failure
+int NeruPerformLeftClickAtPosition(CGPoint position, CGEventFlags flags);
+
+/// Perform right click at position
+/// @param position Target position
+/// @param flags CGEventFlags for modifier keys (0 for none)
+/// @return 1 on success, 0 on failure
+int NeruPerformRightClickAtPosition(CGPoint position, CGEventFlags flags);
+
+/// Perform middle click at position
+/// @param position Target position
+/// @param flags CGEventFlags for modifier keys (0 for none)
+/// @return 1 on success, 0 on failure
+int NeruPerformMiddleClickAtPosition(CGPoint position, CGEventFlags flags);
+
+/// Perform a mouse down at position
+/// @param position Target position
+/// @param moveEvent Move onto position first, a held button's drag type while one is held
+/// @param moveButton Button the move belongs to, ignored for kCGEventMouseMoved
+/// @param downEvent Mouse down event type matching button
+/// @param button Mouse button to press
+/// @param flags CGEventFlags for modifier keys (0 for none)
+/// @return 1 on success, 0 on failure
+int NeruPerformMouseDownAtPosition(
+    CGPoint position, CGEventType moveEvent, CGMouseButton moveButton, CGEventType downEvent, CGMouseButton button,
+    CGEventFlags flags);
+
+/// Perform a mouse up at position
+/// @param position Target position
+/// @param moveEvent Move onto position first, a held button's drag type while one is held
+/// @param moveButton Button the move belongs to, ignored for kCGEventMouseMoved
+/// @param upEvent Mouse up event type matching button
+/// @param button Mouse button to release
+/// @param flags CGEventFlags for modifier keys (0 for none)
+/// @return 1 on success, 0 on failure
+int NeruPerformMouseUpAtPosition(
+    CGPoint position, CGEventType moveEvent, CGMouseButton moveButton, CGEventType upEvent, CGMouseButton button,
+    CGEventFlags flags);
+
+/// Perform a mouse up at the cursor position
+/// @param upEvent Mouse up event type matching button
+/// @param button Mouse button to release
+/// @return 1 on success, 0 on failure
+int NeruPerformMouseUpAtCursor(CGEventType upEvent, CGMouseButton button);
+
+#pragma mark - Screen Functions
+
+/// Check if Mission Control is active
+/// @return true if Mission Control is active, false otherwise
+bool NeruIsMissionControlActive(void);
+
+/// Update the cached Mission Control state and trigger transition callbacks
+void NeruUpdateMissionControlState(void);
+
+/// Check whether the window behind a Mission Control thumbnail is on screen
+/// @param element Element reference, borrowed
+/// @param hasWindow Set to whether the element has a window at all
+/// @return true if the element has a window and that window is on screen
+bool NeruIsElementWindowOnScreen(void *element, bool *hasWindow);
+
+/// Enable or disable Mission Control detection.
+/// When disabled, no timer, window scans, or callbacks are active.
+void NeruSetDetectMissionControlEnabled(bool enabled);
+
+/// Get main screen bounds
+/// @return Main screen bounds rectangle
+CGRect NeruGetMainScreenBounds(void);
+
+/// Get active screen bounds (the screen holding the cursor, else the nearest)
+/// @return Active screen bounds rectangle
+CGRect NeruGetActiveScreenBounds(void);
+
+@class NSScreen;
+
+/// The screen holding point (Quartz coordinates), else the nearest one. nil
+/// only with no screens.
+NSScreen *NeruScreenContainingQuartzPoint(CGPoint point);
+
+/// One connected screen. Localized name and bounds in CG coordinates
+/// (top-left origin, Y down).
+typedef struct {
+	char *name;
+	CGRect bounds;
+} NeruScreenInfo;
+
+/// Get every connected screen, name and bounds together, in NSScreen order.
+/// @param outCount Output parameter for the number of screens returned
+/// @return Array of outCount screens, or NULL when there are none
+/// @note Caller must release the array with NeruFreeScreens()
+/// @note Names aren't unique (two identical monitors share one) and may be
+///       empty. Go names them (ports.NameScreens).
+NeruScreenInfo *NeruGetScreens(int *outCount);
+
+/// Release an array returned by NeruGetScreens
+void NeruFreeScreens(NeruScreenInfo *screens, int count);
+
+/// Get current cursor position
+/// @return Current cursor position
+CGPoint NeruGetCurrentCursorPosition(void);
+
+/// Report whether the macOS Accessibility Zoom feature is currently zoomed in
+/// @return true when the screen is magnified by Accessibility Zoom
+bool NeruIsScreenZoomed(void);
+
+/// Get the on-screen region of the Accessibility Zoom viewport covering a point
+/// @param point Point in global CG coordinates, used to pick the display
+/// @param outViewport Receives the visible rectangle in global CG coordinates
+/// @return 1 when that display is magnified and outViewport was written, 0 otherwise
+int NeruGetZoomViewportForPoint(CGPoint point, CGRect *outViewport);
+
+/// Pan the Accessibility Zoom viewport the least amount that brings target on
+/// screen, like dragging a real mouse into the viewport edge. No-op when not
+/// zoomed.
+/// @param target Point that must end up visible, in global CG coordinates
+/// @note Panning moves the cursor too, so call this before positioning the
+///       cursor.
+void NeruEnsureZoomViewportContainsPoint(CGPoint target);
+
+#endif  // ACCESSIBILITY_H

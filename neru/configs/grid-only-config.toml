@@ -1,0 +1,18 @@
+# Neru Configuration - Grid Only Mode
+
+[hotkeys]
+"Primary+Shift+Space" = "grid"
+"Primary+Shift+S" = "scroll"
+
+[hints]
+enabled = false
+
+[grid]
+enabled = true
+characters = "abcdefghijklmnpqrstuvwxyz"
+max_label_length = 4
+prewarm_enabled = true
+enable_gc = false
+
+[recursive_grid]
+enabled = false

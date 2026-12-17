@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.y3owk1n.neru</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>NERU_BINARY_PATH</string>
+        <string>launch</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <!-- launchd restarts Neru only after a crash or an error exit, so quitting
+         from the menu bar does not restart it. -->
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <!-- Standard output is not redirected. File logging is off by default.
+         With logging.disable_file_logging = false, neru keeps
+         every log line, rotated, at ~/Library/Logs/neru/app.log. Standard error
+         catches what that file cannot, a crash or a failure before the log
+         file is open, so it goes beside it. launchd expands nothing, so
+         NERU_STDERR_PATH must be replaced with an absolute path inside your own
+         home directory; never a shared one such as /tmp. -->
+    <key>StandardErrorPath</key>
+    <string>NERU_STDERR_PATH</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    </dict>
+</dict>
+</plist>

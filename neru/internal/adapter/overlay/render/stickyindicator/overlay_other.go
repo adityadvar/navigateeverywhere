@@ -1,0 +1,66 @@
+//go:build !darwin
+
+package stickyindicator
+
+import (
+	"sync"
+
+	"go.uber.org/zap"
+
+	"github.com/y3owk1n/neru/internal/config"
+)
+
+// Overlay holds the sticky modifiers indicator config and theme on non-darwin
+// targets. The overlay manager's native surface does the drawing.
+type Overlay struct {
+	uiConfig config.StickyModifiersUI
+	theme    config.ThemeProvider
+	logger   *zap.Logger
+	configMu sync.RWMutex
+}
+
+// NewOverlay creates a new sticky modifiers indicator overlay (non-darwin stub).
+func NewOverlay(
+	uiConfig config.StickyModifiersUI,
+	theme config.ThemeProvider,
+	logger *zap.Logger,
+) (*Overlay, error) {
+	return &Overlay{
+		uiConfig: uiConfig,
+		theme:    theme,
+		logger:   logger,
+	}, nil
+}
+
+// Show shows the sticky modifiers indicator overlay (non-darwin stub).
+func (o *Overlay) Show() {}
+
+// Hide hides the sticky modifiers indicator overlay (non-darwin stub).
+func (o *Overlay) Hide() {}
+
+// Clear clears the sticky modifiers indicator overlay (non-darwin stub).
+func (o *Overlay) Clear() {}
+
+// ResizeToActiveScreen resizes the sticky modifiers indicator overlay to the active screen (non-darwin stub).
+func (o *Overlay) ResizeToActiveScreen() {}
+
+// SetConfig updates the overlay configuration (non-darwin stub).
+func (o *Overlay) SetConfig(cfg config.StickyModifiersUI) {
+	o.configMu.Lock()
+	defer o.configMu.Unlock()
+
+	o.uiConfig = cfg
+}
+
+// UIConfig returns the current sticky modifier UI config.
+func (o *Overlay) UIConfig() config.StickyModifiersUI {
+	o.configMu.RLock()
+	defer o.configMu.RUnlock()
+
+	return o.uiConfig
+}
+
+// ThemeProvider returns the active theme provider used to resolve colors.
+func (o *Overlay) ThemeProvider() config.ThemeProvider {
+	return o.theme
+}

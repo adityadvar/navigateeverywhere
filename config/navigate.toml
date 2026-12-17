@@ -1,0 +1,66 @@
+[hotkeys]
+"Primary+Shift+G" = "__disabled__"
+"Primary+Shift+C" = "__disabled__"
+"Primary+Shift+B" = "__disabled__"
+"Primary+Shift+S" = "__disabled__"
+# Raycast Hyper Key with Include Shift off or on.
+"Ctrl+Alt+Cmd+Tab" = "hints left_click"
+"Ctrl+Alt+Shift+Cmd+Tab" = "hints left_click"
+
+"Ctrl+Alt+Cmd+Escape" = 'exec "$NAVIGATE_RESOURCES/../MacOS/SafariSwitcher"'
+"Ctrl+Alt+Shift+Cmd+Escape" = 'exec "$NAVIGATE_RESOURCES/../MacOS/SafariSwitcher"'
+
+[hints]
+spatial_labels = true
+# Keep J and K available for scrolling, including after a region prefix.
+hint_characters = "asdflghrueiwotvpbnmcyzxq"
+strategy = "axtree"
+visible_check_enabled = true
+
+[hints.hotkeys]
+"j" = ["scroll", "action scroll_down"]
+"k" = ["scroll", "action scroll_up"]
+
+[hints.auto_refresh]
+enabled = false
+
+[hints.ui]
+font_size = 10
+font_family = "AvenirNext-DemiBold"
+placement = "bottom"
+border_radius = 3
+padding_x = 3
+padding_y = 1
+border_width = 1
+background_color = { light = "#F3F4F5", dark = "#343538" }
+text_color = { light = "#252629", dark = "#F2F2F3" }
+border_color = { light = "#B8BABE", dark = "#67696D" }
+matched_text_color = { light = "#67696D", dark = "#B8BABE" }
+
+[scroll]
+scroll_step = 85
+
+# Raycast Hyper Key, with or without Shift. Only active in Safari.
+[[app_configs]]
+bundle_id = "com.apple.Safari"
+[app_configs.hotkeys]
+"Ctrl+Alt+Cmd+0" = 'exec /usr/bin/osascript "$NAVIGATE_RESOURCES/safari-tabs.applescript" 0'
+"Ctrl+Alt+Shift+Cmd+0" = 'exec /usr/bin/osascript "$NAVIGATE_RESOURCES/safari-tabs.applescript" 0'
+"Ctrl+Alt+Cmd+1" = 'exec /usr/bin/osascript "$NAVIGATE_RESOURCES/safari-tabs.applescript" 1'
+"Ctrl+Alt+Shift+Cmd+1" = 'exec /usr/bin/osascript "$NAVIGATE_RESOURCES/safari-tabs.applescript" 1'
+"Ctrl+Alt+Cmd+2" = 'exec /usr/bin/osascript "$NAVIGATE_RESOURCES/safari-tabs.applescript" 2'
+"Ctrl+Alt+Shift+Cmd+2" = 'exec /usr/bin/osascript "$NAVIGATE_RESOURCES/safari-tabs.applescript" 2'
+"Ctrl+Alt+Cmd+3" = 'exec /usr/bin/osascript "$NAVIGATE_RESOURCES/safari-tabs.applescript" 3'
+"Ctrl+Alt+Shift+Cmd+3" = 'exec /usr/bin/osascript "$NAVIGATE_RESOURCES/safari-tabs.applescript" 3'
+"Ctrl+Alt+Cmd+4" = 'exec /usr/bin/osascript "$NAVIGATE_RESOURCES/safari-tabs.applescript" 4'
+"Ctrl+Alt+Shift+Cmd+4" = 'exec /usr/bin/osascript "$NAVIGATE_RESOURCES/safari-tabs.applescript" 4'
+"Ctrl+Alt+Cmd+5" = 'exec /usr/bin/osascript "$NAVIGATE_RESOURCES/safari-tabs.applescript" 5'
+"Ctrl+Alt+Shift+Cmd+5" = 'exec /usr/bin/osascript "$NAVIGATE_RESOURCES/safari-tabs.applescript" 5'
+"Ctrl+Alt+Cmd+6" = 'exec /usr/bin/osascript "$NAVIGATE_RESOURCES/safari-tabs.applescript" 6'
+"Ctrl+Alt+Shift+Cmd+6" = 'exec /usr/bin/osascript "$NAVIGATE_RESOURCES/safari-tabs.applescript" 6'
+"Ctrl+Alt+Cmd+7" = 'exec /usr/bin/osascript "$NAVIGATE_RESOURCES/safari-tabs.applescript" 7'
+"Ctrl+Alt+Shift+Cmd+7" = 'exec /usr/bin/osascript "$NAVIGATE_RESOURCES/safari-tabs.applescript" 7'
+"Ctrl+Alt+Cmd+8" = 'exec /usr/bin/osascript "$NAVIGATE_RESOURCES/safari-tabs.applescript" 8'
+"Ctrl+Alt+Shift+Cmd+8" = 'exec /usr/bin/osascript "$NAVIGATE_RESOURCES/safari-tabs.applescript" 8'
+"Ctrl+Alt+Cmd+9" = 'exec /usr/bin/osascript "$NAVIGATE_RESOURCES/safari-tabs.applescript" 9'
+"Ctrl+Alt+Shift+Cmd+9" = 'exec /usr/bin/osascript "$NAVIGATE_RESOURCES/safari-tabs.applescript" 9'

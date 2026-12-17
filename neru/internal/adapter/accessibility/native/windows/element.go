@@ -1,0 +1,213 @@
+//go:build windows
+
+package windows
+
+import (
+	"image"
+	"sync"
+
+	"go.uber.org/zap"
+
+	"github.com/y3owk1n/neru/internal/adapter/accessibility/ax"
+	winplatform "github.com/y3owk1n/neru/internal/adapter/platform/windows"
+	"github.com/y3owk1n/neru/internal/domain/element"
+)
+
+// Element is a UI element for Windows. A window element holds the HWND that UI
+// Automation starts from. Controls hold extracted info and no COM reference.
+type Element struct {
+	bundleIdentifier string
+	pid              int
+	hwnd             uintptr
+	info             *ElementInfo
+}
+
+// Children returns the element's children.
+func (e *Element) Children(role string) ([]*Element, error) { return nil, nil }
+
+// Hash returns a hash of the element.
+func (e *Element) Hash() (uint64, error) { return 0, nil }
+
+// Equal returns true if the elements are equal.
+func (e *Element) Equal(other *Element) bool { return false }
+
+// Clone returns a clone of the element.
+func (e *Element) Clone() (*Element, error) { return &Element{}, nil }
+
+// Release releases the element.
+func (e *Element) Release() {}
+
+// Info retrieves metadata and positioning information for the element.
+func (e *Element) Info() (*ElementInfo, error) {
+	if e == nil || e.info == nil {
+		return &ElementInfo{}, nil
+	}
+
+	return e.info, nil
+}
+
+// BundleIdentifier returns the bundle identifier (exe path on Windows).
+func (e *Element) BundleIdentifier() string {
+	if e == nil {
+		return ""
+	}
+
+	return e.bundleIdentifier
+}
+
+// MenuBar returns the menu bar element (stub).
+func (e *Element) MenuBar() *Element { return nil }
+
+// IsClickable reads the clickable flag set during UI Automation extraction (see
+// extractWinElement).
+func (e *Element) IsClickable(
+	info *ElementInfo,
+	_ map[string]struct{},
+	_ ax.SettingsSource,
+	_ bool,
+) bool {
+	if info != nil {
+		return info.clickable
+	}
+
+	if e != nil && e.info != nil {
+		return e.info.clickable
+	}
+
+	return false
+}
+
+var (
+	windowsClickableRolesMu sync.RWMutex
+	windowsClickableRoles   []string
+)
+
+// SetClickableRoles configures which accessibility roles are treated as clickable.
+func SetClickableRoles(roles []string, _ *zap.Logger) {
+	windowsClickableRolesMu.Lock()
+	defer windowsClickableRolesMu.Unlock()
+
+	windowsClickableRoles = append(windowsClickableRoles[:0:0], roles...)
+}
+
+// ClickableRoles returns the configured clickable roles.
+func ClickableRoles() []string {
+	windowsClickableRolesMu.RLock()
+	defer windowsClickableRolesMu.RUnlock()
+
+	return append([]string(nil), windowsClickableRoles...)
+}
+
+// ElementInfo contains metadata and positioning information for a UI element.
+type ElementInfo struct {
+	position        image.Point
+	size            image.Point
+	title           string
+	description     string
+	value           string
+	identifier      string
+	searchText      string
+	role            string
+	subrole         string
+	roleDescription string
+	isEnabled       bool
+	isFocused       bool
+	clickable       bool
+	pid             int
+}
+
+// Position returns the element position.
+func (ei *ElementInfo) Position() image.Point { return ei.position }
+
+// Size returns the element size.
+func (ei *ElementInfo) Size() image.Point { return ei.size }
+
+// Title returns the element title.
+func (ei *ElementInfo) Title() string { return ei.title }
+
+// Description returns the element description.
+func (ei *ElementInfo) Description() string { return ei.description }
+
+// Value returns the element value.
+func (ei *ElementInfo) Value() string { return ei.value }
+
+// Identifier returns the control's UI Automation AutomationId.
+func (ei *ElementInfo) Identifier() string { return ei.identifier }
+
+// SearchText returns extra searchable text collected from descendant elements.
+func (ei *ElementInfo) SearchText() string { return ei.searchText }
+
+// Role returns the element role.
+func (ei *ElementInfo) Role() string { return ei.role }
+
+// Subrole returns the element subrole.
+func (ei *ElementInfo) Subrole() string { return ei.subrole }
+
+// RoleDescription returns the element role description.
+func (ei *ElementInfo) RoleDescription() string { return ei.roleDescription }
+
+// IsEnabled returns whether the element is enabled.
+func (ei *ElementInfo) IsEnabled() bool { return ei.isEnabled }
+
+// IsFocused returns whether the element is focused.
+func (ei *ElementInfo) IsFocused() bool { return ei.isFocused }
+
+// PID returns the element's process ID.
+func (ei *ElementInfo) PID() int { return ei.pid }
+
+// CheckAccessibilityPermissions verifies permissions for Windows (stub).
+func CheckAccessibilityPermissions() bool {
+	return true
+}
+
+// FocusedApplication returns the focused application via Win32 foreground window APIs.
+func FocusedApplication() *Element {
+	bundleID, pid, err := winplatform.FocusedApplicationIdentity()
+	if err != nil || (bundleID == "" && pid == 0) {
+		return nil
+	}
+
+	return &Element{
+		bundleIdentifier: bundleID,
+		pid:              pid,
+	}
+}
+
+// ApplicationByBundleID returns an application by bundle ID (stub).
+func ApplicationByBundleID(bundleID string) *Element { return nil }
+
+// FrontmostAndPopoverWindows returns the foreground window. UI Automation
+// finds popups under the same root.
+func FrontmostAndPopoverWindows() ([]*Element, error) {
+	window := FrontmostWindow()
+	if window == nil {
+		return []*Element{}, nil
+	}
+
+	return []*Element{window}, nil
+}
+
+// FrontmostWindow returns the foreground window with its HWND, which BuildTree
+// enumerates.
+func FrontmostWindow() *Element {
+	hwnd, ok := winplatform.ForegroundWindowHandle()
+	if !ok {
+		return nil
+	}
+
+	bundleID, pid, _ := winplatform.FocusedApplicationIdentity()
+
+	return &Element{
+		bundleIdentifier: bundleID,
+		pid:              pid,
+		hwnd:             hwnd,
+		info: &ElementInfo{
+			role:      string(element.RoleWindow),
+			isEnabled: true,
+			pid:       pid,
+		},
+	}
+}
+
+// IsMissionControlActive returns whether Mission Control is active (stub).
+func IsMissionControlActive() bool { return false }

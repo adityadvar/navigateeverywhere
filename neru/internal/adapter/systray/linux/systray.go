@@ -1,0 +1,509 @@
+//go:build linux
+
+package linux
+
+import (
+	"fmt"
+	"os"
+	"sync"
+	"sync/atomic"
+
+	"github.com/godbus/dbus/v5"
+
+	"github.com/y3owk1n/neru/internal/adapter/systray/icon"
+	"github.com/y3owk1n/neru/internal/adapter/systray/menuitem"
+)
+
+// Linux tray API: menu tree and item state, served by the SNI and dbusmenu
+// server in dbus.go.
+//
+// linuxTrayIconPNG is the tray tile until the first SetIcon, and the fallback
+// for empty bytes.
+var linuxTrayIconPNG = icon.Brand
+
+var (
+	menuItemsLock sync.RWMutex
+	menuItems     = make(map[int]*MenuItem)
+	nextID        = 1
+	rootChildren  []int
+
+	// busConn is the session bus connection while the tray runs. Nil before
+	// Run or after Quit, so guard emits on running.Load().
+	busConn *dbus.Conn
+
+	running atomic.Bool
+
+	sniInst = &sniServer{
+		id:       "neru",
+		category: "ApplicationStatus",
+		status:   "Active",
+		title:    "Neru",
+	}
+	menuInst = &menuServer{}
+
+	// trayPath must be /StatusNotifierItem. The KDE watcher and plasmashell
+	// expect it, and any other path leaves the item invisible.
+	trayPath = dbus.ObjectPath("/StatusNotifierItem")
+	menuPath = dbus.ObjectPath("/org/y3owk1n/neru/menu")
+
+	// quitMu protects quitCh and quitRequested. Quit can run before quitCh
+	// exists on a fast startup failure, so quitRequested makes newQuitChannel
+	// return a closed channel.
+	quitMu        sync.Mutex
+	quitCh        chan struct{}
+	quitRequested bool
+)
+
+// MenuItem is a menu item in the system tray (Linux).
+type MenuItem struct {
+	*menuitem.State
+
+	ClickedCh chan struct{}
+	id        int
+	parentID  int
+	isSep     bool
+	children  []int
+
+	// mu guards icon. children is under menuItemsLock.
+	mu   sync.RWMutex
+	icon []byte
+}
+
+// SetTooltip does nothing since dbusmenu has no per-item tooltip (Linux).
+// See footnote 7 in docs/contributing/platform-internals.md.
+func (m *MenuItem) SetTooltip(tooltip string) {}
+
+// SetIcon sets the menu item icon (Linux).
+func (m *MenuItem) SetIcon(icon []byte) {
+	m.mu.Lock()
+	m.icon = icon
+	m.mu.Unlock()
+
+	bumpMenu()
+}
+
+// AddSubMenuItem adds a sub menu item to the menu item (Linux).
+func (m *MenuItem) AddSubMenuItem(title string) *MenuItem {
+	item := &MenuItem{
+		State:     menuitem.New(title, bumpMenu),
+		ClickedCh: make(chan struct{}, 1),
+		parentID:  m.id,
+	}
+
+	menuItemsLock.Lock()
+	item.id = registerMenuItemLocked(item)
+	m.children = append(m.children, item.id)
+	menuItemsLock.Unlock()
+
+	bumpMenu()
+
+	return item
+}
+
+// AddSeparator adds a separator to the menu item (Linux).
+func (m *MenuItem) AddSeparator() {
+	sep := &MenuItem{
+		State:    menuitem.New("", bumpMenu),
+		isSep:    true,
+		parentID: m.id,
+	}
+
+	menuItemsLock.Lock()
+	sep.id = registerMenuItemLocked(sep)
+	m.children = append(m.children, sep.id)
+	menuItemsLock.Unlock()
+
+	bumpMenu()
+}
+
+// props returns the dbusmenu property dict for this item. A nil filter
+// returns all of them.
+func (m *MenuItem) props(filter []string) map[string]dbus.Variant {
+	state := m.Snapshot()
+
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	all := map[string]dbus.Variant{
+		"visible": dbus.MakeVariant(!state.Hidden),
+	}
+
+	if m.isSep {
+		all["type"] = dbus.MakeVariant("separator")
+
+		return filterProps(all, filter)
+	}
+
+	all["type"] = dbus.MakeVariant("standard")
+	all["label"] = dbus.MakeVariant(state.Title)
+	all["enabled"] = dbus.MakeVariant(!state.Disabled)
+
+	if len(m.children) > 0 {
+		all["children-display"] = dbus.MakeVariant("submenu")
+	}
+
+	if state.Checked {
+		all["toggle-type"] = dbus.MakeVariant("checkmark")
+		all["toggle-state"] = dbus.MakeVariant(int32(1))
+	}
+
+	if len(m.icon) > 0 {
+		all["icon-data"] = dbus.MakeVariant(pngToPixmaps(m.icon))
+	}
+
+	return filterProps(all, filter)
+}
+
+// filterProps keeps only the requested keys (or all when filter is empty).
+func filterProps(all map[string]dbus.Variant, filter []string) map[string]dbus.Variant {
+	if len(filter) == 0 {
+		return all
+	}
+
+	out := make(map[string]dbus.Variant, len(filter))
+	for _, k := range filter {
+		if v, ok := all[k]; ok {
+			out[k] = v
+		}
+	}
+
+	return out
+}
+
+// Run starts the system tray loop (Linux). It exports the SNI and menu objects,
+// runs onReadyFunc, registers with the StatusNotifierWatcher, and blocks until
+// Quit. With no session bus it falls back to a headless loop.
+func Run(onReadyFunc, onExitFunc func()) {
+	conn, err := dbus.SessionBus()
+	if err != nil {
+		runHeadlessLoop(onReadyFunc, onExitFunc)
+
+		return
+	}
+
+	err = exportTray(conn)
+	if err != nil {
+		_ = conn.Close()
+
+		runHeadlessLoop(onReadyFunc, onExitFunc)
+
+		return
+	}
+
+	busConn = conn
+
+	running.Store(true)
+
+	quit := newQuitChannel()
+
+	if onReadyFunc != nil {
+		onReadyFunc()
+	}
+
+	// Register only after onReady sets the icon and menu. Earlier, plasmashell
+	// caches an empty icon and never shows the item, even after NewIcon.
+	err = registerStatusNotifier(conn)
+	if err != nil {
+		_ = conn.Close()
+		// onReady already ran, so the headless fallback must not invoke it again.
+		runHeadlessLoop(nil, onExitFunc)
+
+		return
+	}
+
+	// Emit LayoutUpdated so a host that cached an empty tree refetches.
+	bumpMenu()
+
+	emitSNI("NewIcon")
+
+	<-quit
+
+	running.Store(false)
+
+	busConn = nil
+
+	_ = conn.Close()
+
+	if onExitFunc != nil {
+		onExitFunc()
+	}
+}
+
+// RunHeadless keeps the process alive until Quit with no status icon and no
+// D-Bus registration (Linux).
+func RunHeadless(onReadyFunc, onExitFunc func()) {
+	runHeadlessLoop(onReadyFunc, onExitFunc)
+}
+
+// Quit quits the application (Linux). Safe before Run or RunHeadless, the
+// loop then exits as soon as it starts.
+func Quit() {
+	quitMu.Lock()
+	defer quitMu.Unlock()
+
+	if quitRequested {
+		return
+	}
+
+	quitRequested = true
+
+	if quitCh != nil {
+		close(quitCh)
+	}
+}
+
+// newQuitChannel creates the quit channel for a starting loop, already closed
+// if Quit ran.
+func newQuitChannel() chan struct{} {
+	quitMu.Lock()
+	defer quitMu.Unlock()
+
+	quitCh = make(chan struct{})
+
+	if quitRequested {
+		close(quitCh)
+	}
+
+	return quitCh
+}
+
+// SetTitle sets the title of the system tray icon (Linux).
+func SetTitle(title string) {
+	sniInst.mu.Lock()
+	sniInst.title = title
+	sniInst.mu.Unlock()
+
+	emitSNI("NewTitle")
+}
+
+// SetIcon sets the tray icon from PNG bytes. Empty bytes fall back to the
+// embedded brand tile.
+func SetIcon(iconBytes []byte) {
+	if len(iconBytes) == 0 {
+		iconBytes = linuxTrayIconPNG
+	}
+
+	setTrayIcon(iconBytes)
+}
+
+// SetTemplateIcon sets the tray icon from PNG bytes. SNI has no template
+// images, so the flag is ignored.
+func SetTemplateIcon(iconBytes []byte, template bool) {
+	SetIcon(iconBytes)
+}
+
+// AddMenuItem adds a menu item to the system tray (Linux).
+func AddMenuItem(title string) *MenuItem {
+	item := &MenuItem{
+		State:     menuitem.New(title, bumpMenu),
+		ClickedCh: make(chan struct{}, 1),
+		parentID:  0,
+	}
+
+	menuItemsLock.Lock()
+	item.id = registerMenuItemLocked(item)
+	rootChildren = append(rootChildren, item.id)
+	menuItemsLock.Unlock()
+
+	bumpMenu()
+
+	return item
+}
+
+// AddSeparator adds a separator to the system tray (Linux).
+func AddSeparator() {
+	sep := &MenuItem{
+		State:    menuitem.New("", bumpMenu),
+		isSep:    true,
+		parentID: 0,
+	}
+
+	menuItemsLock.Lock()
+	sep.id = registerMenuItemLocked(sep)
+	rootChildren = append(rootChildren, sep.id)
+	menuItemsLock.Unlock()
+
+	bumpMenu()
+}
+
+// setTrayIcon stores the PNG as an SNI pixmap and notifies the host.
+func setTrayIcon(icon []byte) {
+	pix := pngToPixmaps(icon)
+
+	sniInst.mu.Lock()
+	sniInst.iconPix = pix
+	sniInst.mu.Unlock()
+
+	emitSNI("NewIcon")
+}
+
+// registerMenuItemLocked assigns the next id and stores the item. The caller
+// must hold menuItemsLock.
+func registerMenuItemLocked(item *MenuItem) int {
+	id := nextID
+	nextID++
+	menuItems[id] = item
+
+	return id
+}
+
+// ResetForTesting resets all global state (Linux).
+func ResetForTesting() {
+	menuItemsLock.Lock()
+	menuItems = make(map[int]*MenuItem)
+	nextID = 1
+	rootChildren = nil
+	menuItemsLock.Unlock()
+
+	sniInst.mu.Lock()
+	sniInst.title = "Neru"
+	sniInst.iconPix = nil
+	sniInst.tip = toolTip{}
+	sniInst.status = "Active"
+	sniInst.mu.Unlock()
+
+	menuInst.mu.Lock()
+	menuInst.revision = 0
+	menuInst.mu.Unlock()
+
+	quitMu.Lock()
+	quitCh = nil
+	quitRequested = false
+	quitMu.Unlock()
+}
+
+// runHeadlessLoop invokes onReady, blocks until Quit, then invokes onExit.
+func runHeadlessLoop(onReadyFunc, onExitFunc func()) {
+	running.Store(false)
+
+	quit := newQuitChannel()
+
+	if onReadyFunc != nil {
+		onReadyFunc()
+	}
+
+	<-quit
+
+	if onExitFunc != nil {
+		onExitFunc()
+	}
+}
+
+// bumpMenu increments the menu revision and emits LayoutUpdated so the host
+// refetches. The revision is recorded even before the tray runs.
+func bumpMenu() {
+	menuInst.mu.Lock()
+	menuInst.revision++
+	rev := menuInst.revision
+	menuInst.mu.Unlock()
+
+	if !running.Load() || busConn == nil {
+		return
+	}
+
+	_ = busConn.Emit(menuPath, "com.canonical.dbusmenu.LayoutUpdated", rev, int32(-1))
+}
+
+// emitSNI emits a StatusNotifierItem signal on the tray path. Does nothing
+// when the tray isn't running.
+func emitSNI(signal string) {
+	if !running.Load() || busConn == nil {
+		return
+	}
+
+	_ = busConn.Emit(trayPath, "org.kde.StatusNotifierItem."+signal)
+}
+
+// exportTray exports the SNI and menu objects and requests the well-known
+// item name. Watcher registration waits for onReady (see Run).
+func exportTray(conn *dbus.Conn) error {
+	sniInst.menuPath = menuPath
+
+	err := conn.Export(sniInst, trayPath, "org.kde.StatusNotifierItem")
+	if err != nil {
+		return fmt.Errorf("export SNI: %w", err)
+	}
+
+	err = conn.Export(sniInst, trayPath, "org.freedesktop.DBus.Properties")
+	if err != nil {
+		return fmt.Errorf("export SNI properties: %w", err)
+	}
+
+	err = conn.Export(menuInst, menuPath, "com.canonical.dbusmenu")
+	if err != nil {
+		return fmt.Errorf("export menu: %w", err)
+	}
+
+	err = conn.Export(menuPropsServer{}, menuPath, "org.freedesktop.DBus.Properties")
+	if err != nil {
+		return fmt.Errorf("export menu properties: %w", err)
+	}
+
+	name := fmt.Sprintf("org.kde.StatusNotifierItem-%d-1", os.Getpid())
+
+	reply, err := conn.RequestName(name, dbus.NameFlagDoNotQueue)
+	if err != nil {
+		return fmt.Errorf("request name: %w", err)
+	}
+
+	if reply != dbus.RequestNameReplyPrimaryOwner {
+		return fmt.Errorf("%s: reply %d: %w", name, reply, errCannotOwnSNIName)
+	}
+
+	return nil
+}
+
+// registerStatusNotifier registers this item with StatusNotifierWatcher so
+// hosts display it.
+func registerStatusNotifier(conn *dbus.Conn) error {
+	name := fmt.Sprintf("org.kde.StatusNotifierItem-%d-1", os.Getpid())
+
+	obj := conn.Object("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher")
+
+	err := obj.Call(
+		"org.kde.StatusNotifierWatcher.RegisterStatusNotifierItem",
+		0,
+		name,
+	).Err
+	if err != nil {
+		return fmt.Errorf("register with watcher: %w", err)
+	}
+
+	return nil
+}
+
+// menuPropsServer implements org.freedesktop.DBus.Properties for the menu
+// object (Version, Status, TextDirection).
+type menuPropsServer struct{}
+
+func (menuPropsServer) Get(iface, prop string) (dbus.Variant, *dbus.Error) {
+	val, err := getMenuProperty(iface, prop)
+	if err != nil {
+		return dbus.Variant{}, dbus.NewError(
+			"org.freedesktop.DBus.Properties.Error.UnknownProperty",
+			[]any{err.Error()},
+		)
+	}
+
+	return val, nil
+}
+
+func (menuPropsServer) GetAll(iface string) (map[string]dbus.Variant, *dbus.Error) {
+	out := map[string]dbus.Variant{}
+
+	for _, p := range []string{"Version", propStatus, "TextDirection"} {
+		v, err := getMenuProperty(iface, p)
+		if err == nil {
+			out[p] = v
+		}
+	}
+
+	return out, nil
+}
+
+func (menuPropsServer) Set(iface, prop string, val dbus.Variant) *dbus.Error {
+	return dbus.NewError(
+		"org.freedesktop.DBus.Properties.Error.ReadOnly",
+		[]any{"menu properties are read-only"},
+	)
+}

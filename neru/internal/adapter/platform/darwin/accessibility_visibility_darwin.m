@@ -1,0 +1,101 @@
+//
+//  accessibility_visibility.m
+//  Neru
+//
+//  Copyright © 2025 Neru. All rights reserved.
+//
+
+#import "accessibility_constants.h"
+#import "accessibility_visibility.h"
+
+#import <Cocoa/Cocoa.h>
+
+#pragma mark - Visibility Functions
+
+/// Check whether a point belongs to elementPid's app, so no other window covers it
+/// @param point Screen position to check
+/// @param elementPid Process identifier of the element
+/// @return true if point is visible, false otherwise
+bool NeruIsPointVisible(CGPoint point, pid_t elementPid) {
+	AXUIElementRef systemWide = AXUIElementCreateSystemWide();
+	if (!systemWide)
+		return true;
+
+	AXUIElementRef elementAtPoint = NULL;
+	AXError error = AXUIElementCopyElementAtPosition(systemWide, point.x, point.y, &elementAtPoint);
+	CFRelease(systemWide);
+
+	if (error != kAXErrorSuccess || !elementAtPoint) {
+		return true;  // Assume visible if we can't check
+	}
+
+	// The point is visible if it belongs to the same application
+	pid_t pidAtPoint;
+	bool isVisible = false;
+	if (AXUIElementGetPid(elementAtPoint, &pidAtPoint) == kAXErrorSuccess) {
+		isVisible = (pidAtPoint == elementPid);
+	}
+
+	CFRelease(elementAtPoint);
+	return isVisible;
+}
+
+/// Check whether an element is occluded by sampling several points
+/// @param elementRect Element bounds
+/// @param elementPid Process identifier of the element
+/// @return true if element is occluded, false otherwise
+static bool isElementOccluded(CGRect elementRect, pid_t elementPid) {
+	// Sample 5 points: center and 4 corners (slightly inset)
+	CGFloat inset = kNeruVisibilityInsetPoints;
+	CGPoint samplePoints[5] = {
+	    // Center
+	    CGPointMake(
+	        elementRect.origin.x + elementRect.size.width / 2, elementRect.origin.y + elementRect.size.height / 2),
+	    // Top-left
+	    CGPointMake(elementRect.origin.x + inset, elementRect.origin.y + inset),
+	    // Top-right
+	    CGPointMake(elementRect.origin.x + elementRect.size.width - inset, elementRect.origin.y + inset),
+	    // Bottom-left
+	    CGPointMake(elementRect.origin.x + inset, elementRect.origin.y + elementRect.size.height - inset),
+	    // Bottom-right
+	    CGPointMake(
+	        elementRect.origin.x + elementRect.size.width - inset,
+	        elementRect.origin.y + elementRect.size.height - inset)};
+
+	// Element is considered visible if at least kNeruMinVisibleSamplePoints are visible
+	int visiblePoints = 0;
+	for (int i = 0; i < 5; i++) {
+		if (NeruIsPointVisible(samplePoints[i], elementPid)) {
+			visiblePoints++;
+			if (visiblePoints >= kNeruMinVisibleSamplePoints) {
+				return false;  // Not occluded
+			}
+		}
+	}
+
+	return true;  // Occluded (fewer than kNeruMinVisibleSamplePoints visible)
+}
+
+#pragma mark - String Conversion Functions
+
+/// Convert a CFStringRef to a UTF-8 C string
+/// @param cfStr CFString reference
+/// @return C string (must be freed by caller)
+char *NeruCFStringToCString(CFStringRef cfStr) {
+	if (!cfStr)
+		return NULL;
+
+	CFIndex length = CFStringGetLength(cfStr);
+	CFIndex maxSize = CFStringGetMaximumSizeForEncoding(length, kCFStringEncodingUTF8) + 1;
+
+	char *buffer = (char *)malloc(maxSize);
+	if (!buffer)
+		return NULL;
+
+	if (CFStringGetCString(cfStr, buffer, maxSize, kCFStringEncodingUTF8)) {
+		return buffer;
+	}
+
+	free(buffer);
+	return NULL;
+}

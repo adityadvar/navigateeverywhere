@@ -1,0 +1,149 @@
+//go:build integration && darwin
+
+package eventtap_test
+
+import (
+	"context"
+	"os"
+	"runtime"
+	"testing"
+
+	"github.com/y3owk1n/neru/internal/adapter/eventtap"
+	"github.com/y3owk1n/neru/internal/adapter/logger"
+	"github.com/y3owk1n/neru/internal/adapter/platform/darwin" // Link CGO implementations
+)
+
+// Lock the main thread during init so TestMain runs on it.
+func init() {
+	runtime.LockOSThread()
+}
+
+// TestMain services the macOS main run loop. Hotkey string to key code
+// resolution runs on the main queue, which a plain `go test` binary never drains.
+func TestMain(m *testing.M) {
+	os.Exit(darwin.RunMainLoopForTesting(m.Run))
+}
+
+// requireDesktop skips unless the run opted into tests that drive the real
+// desktop. `just test-desktop` sets the variable.
+func requireDesktop(t *testing.T) {
+	t.Helper()
+
+	if os.Getenv("NERU_DESKTOP_TESTS") == "" {
+		t.Skip("skipping desktop-driving test; run `just test-desktop` to include it")
+	}
+}
+
+// TestEventTapAdapterIntegration needs accessibility permission and can fail
+// in headless CI.
+func TestEventTapAdapterIntegration(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping integration test in short mode")
+	}
+
+	requireDesktop(t)
+
+	logger := logger.Get()
+
+	tap := eventtap.NewEventTap(func(_ string) {}, logger)
+	if tap == nil {
+		t.Skip("Skipping EventTap test: failed to create event tap (missing permissions?)")
+	}
+
+	adapter := eventtap.NewAdapter(tap, logger)
+
+	ctx := context.Background()
+
+	t.Run("Enable and Disable", func(t *testing.T) {
+		enableErr := adapter.Enable(ctx)
+		if enableErr != nil {
+			t.Errorf("Enable() error = %v, want nil", enableErr)
+		}
+
+		if !adapter.IsEnabled() {
+			t.Error("IsEnabled() = false, want true")
+		}
+
+		disableErr := adapter.Disable(ctx)
+		if disableErr != nil {
+			t.Errorf("Disable() error = %v, want nil", disableErr)
+		}
+
+		if adapter.IsEnabled() {
+			t.Error("IsEnabled() = true, want false")
+		}
+	})
+
+	t.Run("SetHandler is inert and leaves the tap usable", func(t *testing.T) {
+		// On darwin the key handler is fixed at NewEventTap. Adapter.SetHandler only
+		// warns. Check the replacement never runs and the tap's enable state holds.
+		err := adapter.Enable(ctx)
+		if err != nil {
+			t.Fatalf("Enable() error = %v, want nil", err)
+		}
+
+		t.Cleanup(func() { _ = adapter.Disable(ctx) })
+
+		replaced := false
+
+		adapter.SetHandler(func(_ string) { replaced = true })
+
+		if replaced {
+			t.Error("handler passed to SetHandler was invoked; darwin SetHandler must stay inert")
+		}
+
+		if !adapter.IsEnabled() {
+			t.Error("IsEnabled() = false after SetHandler, want the tap to stay enabled")
+		}
+	})
+
+	t.Run("SetHotkeys accepts populated and empty sets", func(t *testing.T) {
+		err := adapter.Enable(ctx)
+		if err != nil {
+			t.Fatalf("Enable() error = %v, want nil", err)
+		}
+
+		t.Cleanup(func() { _ = adapter.Disable(ctx) })
+
+		// An empty slice clears monitoring, so populated, empty, populated must leave
+		// the tap enabled and usable.
+		for _, hotkeys := range [][]string{
+			{"cmd+shift+k", "cmd+shift+l"},
+			{},
+			nil,
+			{"cmd+shift+k"},
+		} {
+			adapter.SetHotkeys(hotkeys)
+
+			if !adapter.IsEnabled() {
+				t.Fatalf("IsEnabled() = false after SetHotkeys(%v), want true", hotkeys)
+			}
+		}
+	})
+
+	t.Run("SetKeyboardLayout reports whether the layout resolved", func(t *testing.T) {
+		// SetKeyboardLayout returns false for an unknown layout so callers can fall back
+		// on a config typo.
+		if adapter.SetKeyboardLayout("com.apple.keylayout.NotARealLayout") {
+			t.Error("SetKeyboardLayout(bogus layout) = true, want false")
+		}
+
+		if !adapter.SetKeyboardLayout("com.apple.keylayout.US") {
+			t.Error("SetKeyboardLayout(com.apple.keylayout.US) = false, want true")
+		}
+	})
+
+	t.Run("Destroy", func(t *testing.T) {
+		// Destroying a separate tap leaves the shared adapter alone.
+		testTap := eventtap.NewEventTap(func(_ string) {}, logger)
+		if testTap == nil {
+			t.Skip("Skipping Destroy test: failed to create event tap")
+		}
+
+		testAdapter := eventtap.NewAdapter(testTap, logger)
+
+		_ = testAdapter.Enable(ctx)
+
+		testAdapter.Destroy()
+	})
+}

@@ -1,0 +1,72 @@
+//go:build linux
+
+package linux
+
+import "sync"
+
+// HotkeyDispatcher runs hotkey callbacks in order, one at a time, off the key
+// reading goroutine, since callbacks take the mode handler's lock and the
+// handler waits on the reader. Unbounded, since a dropped release leaves a
+// repeat running.
+type HotkeyDispatcher struct {
+	mu      sync.Mutex
+	ready   *sync.Cond
+	queue   []func()
+	stopped bool
+}
+
+// NewHotkeyDispatcher starts a dispatcher.
+func NewHotkeyDispatcher() *HotkeyDispatcher {
+	dispatcher := &HotkeyDispatcher{}
+	dispatcher.ready = sync.NewCond(&dispatcher.mu)
+
+	go dispatcher.run()
+
+	return dispatcher
+}
+
+// Dispatch queues callback. It never blocks the reader.
+func (d *HotkeyDispatcher) Dispatch(callback func()) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if d.stopped {
+		return
+	}
+
+	d.queue = append(d.queue, callback)
+	d.ready.Signal()
+}
+
+// Stop ends the dispatcher after it runs what's queued. It doesn't wait, since a
+// queued callback may need a lock the caller holds.
+func (d *HotkeyDispatcher) Stop() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	d.stopped = true
+	d.ready.Signal()
+}
+
+func (d *HotkeyDispatcher) run() {
+	for {
+		d.mu.Lock()
+
+		for len(d.queue) == 0 && !d.stopped {
+			d.ready.Wait()
+		}
+
+		if len(d.queue) == 0 {
+			d.mu.Unlock()
+
+			return
+		}
+
+		callback := d.queue[0]
+		d.queue[0] = nil
+		d.queue = d.queue[1:]
+		d.mu.Unlock()
+
+		callback()
+	}
+}

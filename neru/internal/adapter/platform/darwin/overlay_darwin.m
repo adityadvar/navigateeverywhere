@@ -1,0 +1,4674 @@
+//
+//  overlay.m
+//  Neru
+//
+//  Copyright © 2025 Neru. All rights reserved.
+//
+
+#import "accessibility.h"
+#import "keytiming.h"
+#import "overlay.h"
+
+#import <Cocoa/Cocoa.h>
+#import <CoreText/CoreText.h>
+#import <QuartzCore/QuartzCore.h>
+#import <stdatomic.h>
+
+#pragma mark - HintItem Class
+
+@interface HintItem : NSObject
+@property(nonatomic, copy) NSString *label;
+@property(nonatomic, assign) CGPoint position;
+@property(nonatomic, assign) CGSize size;
+@property(nonatomic, assign) int matchedPrefixLength;
+@property(nonatomic, assign) BOOL showArrow;
+@property(nonatomic, assign) int placement;
+@end
+
+@implementation HintItem
+
+- (instancetype)init {
+	self = [super init];
+	if (self) {
+		_showArrow = YES;
+		_placement = 3;  // Bottom. buildHintItems sets the real one.
+	}
+	return self;
+}
+
+- (BOOL)isEqual:(id)object {
+	if (self == object)
+		return YES;
+	if (![object isKindOfClass:[HintItem class]])
+		return NO;
+
+	HintItem *other = (HintItem *)object;
+	return self.position.x == other.position.x && self.position.y == other.position.y;
+}
+
+- (NSUInteger)hash {
+	NSUInteger hx = [[NSNumber numberWithDouble:self.position.x] hash];
+	NSUInteger hy = [[NSNumber numberWithDouble:self.position.y] hash];
+	return hx ^ (hy * 31);
+}
+
+@end
+
+@interface SearchInputItem : NSObject
+@property(nonatomic, copy) NSString *query;
+@property(nonatomic, assign) NSInteger resultCount;
+@property(nonatomic, assign) CGPoint position;
+@property(nonatomic, assign) CGFloat width;
+@end
+
+@implementation SearchInputItem
+@end
+
+#pragma mark - GridCellItem Class
+
+@interface GridCellItem : NSObject
+@property(nonatomic, copy) NSString *label;
+@property(nonatomic, assign) CGRect bounds;
+@property(nonatomic, assign) BOOL isMatched;
+@property(nonatomic, assign) BOOL isSubgrid;
+@property(nonatomic, assign) int matchedPrefixLength;
+@end
+
+@implementation GridCellItem
+
+- (instancetype)init {
+	self = [super init];
+	if (self) {
+		_isMatched = NO;
+		_isSubgrid = NO;
+		_matchedPrefixLength = 0;
+	}
+	return self;
+}
+
+- (BOOL)isEqual:(id)object {
+	if (self == object)
+		return YES;
+	if (![object isKindOfClass:[GridCellItem class]])
+		return NO;
+
+	GridCellItem *other = (GridCellItem *)object;
+	return CGRectEqualToRect(self.bounds, other.bounds);
+}
+
+- (NSUInteger)hash {
+	NSUInteger hx = [[NSNumber numberWithDouble:self.bounds.origin.x] hash];
+	NSUInteger hy = [[NSNumber numberWithDouble:self.bounds.origin.y] hash];
+	NSUInteger hw = [[NSNumber numberWithDouble:self.bounds.size.width] hash];
+	NSUInteger hh = [[NSNumber numberWithDouble:self.bounds.size.height] hash];
+	return hx ^ (hy * 31) ^ (hw * 127) ^ (hh * 8191);
+}
+
+@end
+
+/// Default hint font size (bold system font).
+static const CGFloat kDefaultHintFontSize = 10.0;
+/// Default grid font size (system font).
+static const CGFloat kDefaultGridFontSize = 10.0;
+
+/// Hint arrow height, 0 when hidden.
+static const CGFloat kHintArrowHeight = 1.0;
+/// Arrow base width over its height.
+static const CGFloat kHintArrowWidthMultiplier = 3.5;
+/// Gap between the arrow tip and the element.
+static const CGFloat kHintArrowGap = 1.0;
+
+/// Where a badge sits relative to its element. Values match the
+/// HINT_PLACEMENT_* macros in overlay.h that Go passes in.
+typedef NS_ENUM(NSInteger, HintPlacement) {
+	HintPlacementTop = HINT_PLACEMENT_TOP,
+	HintPlacementCenter = HINT_PLACEMENT_CENTER,
+	HintPlacementBottom = HINT_PLACEMENT_BOTTOM,
+};
+
+#pragma mark - Layer Tree Classes
+
+@class OverlayView;
+
+/// What an item layer draws. OverlayView draws every kind in view coordinates.
+/// The layer only sets which pixels it covers.
+typedef NS_ENUM(NSInteger, NeruItemKind) {
+	NeruItemKindHint,
+	NeruItemKindText,
+	NeruItemKindSearchInput,
+};
+
+/// A layer sized to one drawn item, so overlay memory scales with what's on
+/// screen and not with screen size.
+@interface NeruItemLayer : CALayer
+@property(nonatomic, assign) NeruItemKind kind;
+@property(nonatomic, strong) id item;                     ///< HintItem or SearchInputItem drawn
+@property(nonatomic, copy) NSString *text;                ///< Plain text drawn
+@property(nonatomic, strong) NSFont *font;                ///< Font of text
+@property(nonatomic, strong) NSColor *color;              ///< Color of plain text
+@property(nonatomic, assign) NSSize textSize;             ///< text measured in font
+@property(nonatomic, assign) int matchedPrefixLength;     ///< Characters drawn as matched
+@property(nonatomic, assign) NSUInteger styleGeneration;  ///< Style the contents were drawn with
+@property(nonatomic, assign) CGRect itemRect;             ///< What is drawn (view coordinates)
+@property(nonatomic, assign) CGPoint drawOrigin;          ///< View point at the layer's origin
+@property(nonatomic, assign) CGRect drawnRect;            ///< itemRect relative to the layer when last drawn
+@property(nonatomic, strong) CALayer *boundary;           ///< Hint target highlight, below the badge
+@end
+
+@implementation NeruItemLayer
+@end
+
+/// One character in one font, color and scale, drawn once and shared by every
+/// label showing it.
+@interface NeruGlyph : NSObject
+@property(nonatomic, strong) id image;     ///< CGImageRef
+@property(nonatomic, assign) CGSize size;  ///< Image size in points, padding included
+@end
+
+@implementation NeruGlyph
+@end
+
+/// A text's pieces in one font and where each starts.
+@interface NeruTextLayout : NSObject
+@property(nonatomic, assign) NSSize size;
+@property(nonatomic, strong) NSArray<NSString *> *characters;  ///< The text in pieces the font draws apart
+@property(nonatomic, strong) NSArray<NSNumber *> *locations;   ///< Each piece's index in the text
+@property(nonatomic, strong) NSArray<NSNumber *> *offsets;     ///< Each piece's x from the line start
+@end
+
+@implementation NeruTextLayout
+@end
+
+/// Glyph images for one font, color and scale, and the text layouts in that
+/// font. A repeated label costs only lookups.
+@interface NeruGlyphSet : NSObject
+@property(nonatomic, strong) NSFont *font;
+@property(nonatomic, strong) NSColor *color;
+@property(nonatomic, assign) CGFloat scale;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, NeruGlyph *> *glyphs;
+@property(nonatomic, strong) NSCache<NSString *, NeruTextLayout *> *layouts;
+@end
+
+@implementation NeruGlyphSet
+@end
+
+/// A line of text built from shared glyph images, one sublayer per character. A
+/// bitmap per label in a dense grid would cost as much as a screen-sized one.
+@interface NeruLabelLayer : CALayer
+@property(nonatomic, strong) NeruTextLayout *layout;
+@property(nonatomic, strong) NeruGlyphSet *glyphSet;
+@property(nonatomic, strong) NeruGlyphSet *matchedGlyphSet;
+@property(nonatomic, assign) int matchedPrefixLength;
+@property(nonatomic, strong) NSMutableArray<CALayer *> *glyphLayers;
+@property(nonatomic, strong) CALayer *badge;  ///< Rounded background behind the text, when configured
+@end
+
+@implementation NeruLabelLayer
+@end
+
+/// One grid cell. The layer paints the background, border and labels are
+/// sublayers.
+@interface NeruCellLayer : CALayer
+@property(nonatomic, strong) CALayer *border;
+@property(nonatomic, strong) NeruLabelLayer *label;
+@property(nonatomic, strong) NeruLabelLayer *fadeLabel;  ///< Outgoing label while a transition cross-fades
+@property(nonatomic, strong) NSMutableArray<NeruLabelLayer *> *subKeys;
+// Last placement. Rendering skips the cell if none of it changed.
+@property(nonatomic, assign) NSUInteger placedGeneration;
+@property(nonatomic, assign) CGRect placedRect;
+@property(nonatomic, assign) BOOL placedMatched;
+@property(nonatomic, assign) int placedMatchedPrefixLength;
+@property(nonatomic, copy) NSString *placedLabel;
+@end
+
+@implementation NeruCellLayer
+@end
+
+/// Draws item layers and turns off implicit animations.
+@interface NeruLayerDrawer : NSObject <CALayerDelegate>
+@property(nonatomic, weak) OverlayView *view;
+@end
+
+#pragma mark - Overlay View Interface
+
+/// A tree of small layers, one per item. A screen-sized bitmap costs 32MB at 4K
+/// and the system keeps it after the overlay hides.
+@interface OverlayView : NSView
+@property(nonatomic, strong) NSMutableArray<HintItem *> *hints;     ///< Hints array
+@property(nonatomic, strong) NSFont *hintFont;                      ///< Hint font
+@property(nonatomic, strong) NSColor *hintTextColor;                ///< Hint text color
+@property(nonatomic, strong) NSColor *hintMatchedTextColor;         ///< Hint matched text color
+@property(nonatomic, strong) NSColor *hintBackgroundColor;          ///< Hint background color
+@property(nonatomic, strong) NSColor *hintBorderColor;              ///< Hint border color
+@property(nonatomic, strong) NSColor *hintBoundaryBackgroundColor;  ///< Target boundary fill color
+@property(nonatomic, strong) NSColor *hintBoundaryBorderColor;      ///< Target boundary stroke color
+@property(nonatomic, assign) CGFloat hintBorderRadius;              ///< Hint border radius
+@property(nonatomic, assign) CGFloat hintBorderWidth;               ///< Hint border width
+@property(nonatomic, assign) CGFloat hintPaddingX;                  ///< Hint horizontal padding
+@property(nonatomic, assign) CGFloat hintPaddingY;                  ///< Hint vertical padding
+@property(nonatomic, assign) BOOL hintBoundaryHighlightEnabled;     ///< Draw target boundary highlight
+@property(nonatomic, assign) CGFloat hintBoundaryBorderWidth;       ///< Target boundary stroke width
+@property(nonatomic, assign) CGFloat hintBoundaryBorderRadius;      ///< Target boundary corner radius
+@property(nonatomic, strong) SearchInputItem *searchInput;          ///< Active hints search input
+@property(nonatomic, strong) NSFont *searchInputFont;               ///< Search input font
+@property(nonatomic, strong) NSColor *searchInputTextColor;         ///< Search input text color
+@property(nonatomic, strong) NSColor *searchInputBackgroundColor;   ///< Search input background color
+@property(nonatomic, strong) NSColor *searchInputBorderColor;       ///< Search input border color
+@property(nonatomic, assign) CGFloat searchInputBorderRadius;       ///< Search input border radius
+@property(nonatomic, assign) CGFloat searchInputBorderWidth;        ///< Search input border width
+@property(nonatomic, assign) CGFloat searchInputPaddingX;           ///< Search input horizontal padding
+@property(nonatomic, assign) CGFloat searchInputPaddingY;           ///< Search input vertical padding
+
+@property(nonatomic, strong) NSMutableArray<GridCellItem *> *gridCells;         ///< Grid cells array
+@property(nonatomic, strong) NSArray<GridCellItem *> *transitionFromGridCells;  ///< Previous grid cells for animation
+@property(nonatomic, strong) NSArray<GridCellItem *> *transitionToGridCells;    ///< Target grid cells for animation
+@property(nonatomic, strong) NSTimer *gridTransitionTimer;            ///< Display timer for recursive-grid animation
+@property(nonatomic, assign) CFTimeInterval gridTransitionStartTime;  ///< Animation start timestamp
+@property(nonatomic, assign) CFTimeInterval gridTransitionDuration;   ///< Animation duration
+@property(nonatomic, assign) BOOL gridTransitionActive;               ///< Whether recursive-grid animation is active
+@property(nonatomic, assign)
+    BOOL gridTransitionUseLinearEasing;               ///< Use linear easing when continuing animation (avoids stutter)
+@property(nonatomic, strong) NSFont *gridFont;        ///< Grid font
+@property(nonatomic, strong) NSColor *gridTextColor;  ///< Grid text color
+@property(nonatomic, strong) NSColor *gridMatchedTextColor;            ///< Grid matched text color
+@property(nonatomic, strong) NSColor *gridMatchedBackgroundColor;      ///< Grid matched background color
+@property(nonatomic, strong) NSColor *gridMatchedBorderColor;          ///< Grid matched border color
+@property(nonatomic, strong) NSColor *gridBackgroundColor;             ///< Grid background color
+@property(nonatomic, strong) NSColor *gridLabelBackgroundColor;        ///< Grid label badge background color
+@property(nonatomic, strong) NSColor *gridBorderColor;                 ///< Grid border color
+@property(nonatomic, assign) CGFloat gridBorderWidth;                  ///< Grid border width
+@property(nonatomic, assign) BOOL gridDrawLabelBackground;             ///< Draw label badge background
+@property(nonatomic, assign) CGFloat gridLabelBackgroundPaddingX;      ///< Grid label badge horizontal padding
+@property(nonatomic, assign) CGFloat gridLabelBackgroundPaddingY;      ///< Grid label badge vertical padding
+@property(nonatomic, assign) CGFloat gridLabelBackgroundBorderRadius;  ///< Grid label badge border radius
+@property(nonatomic, assign) CGFloat gridLabelBackgroundBorderWidth;   ///< Grid label badge border width
+@property(nonatomic, assign) BOOL hideUnmatched;                       ///< Hide unmatched cells
+@property(nonatomic, assign) BOOL pendingHideUnmatched;                ///< Hiding waits for the next match update
+@property(nonatomic, assign) BOOL gridHideLabel;                ///< Cells are too small for a label at any allowed size
+@property(nonatomic, strong) NSFont *gridTransitionFont;        ///< Label font held while a transition runs
+@property(nonatomic, assign) BOOL gridTransitionHideLabel;      ///< Hide labels while a transition runs
+@property(nonatomic, strong) NSFont *gridTransitionSubKeyFont;  ///< Preview font held while a transition runs
+@property(nonatomic, assign) BOOL gridTransitionHideSubKeyPreview;  ///< Hide the preview while a transition runs
+@property(nonatomic, strong)
+    NSMutableDictionary<NSString *, NSFont *> *gridTransitionFontCache;  ///< Transition fonts by family and size
+
+// Sub-key preview, a mini key grid inside each cell.
+@property(nonatomic, assign) BOOL gridDrawSubKeyPreview;             ///< Draw sub-key preview mini-grid
+@property(nonatomic, assign) int gridSubKeyCols;                     ///< Sub-key preview grid columns
+@property(nonatomic, assign) int gridSubKeyRows;                     ///< Sub-key preview grid rows
+@property(nonatomic, strong) NSFont *gridSubKeyFont;                 ///< Sub-key preview font
+@property(nonatomic, strong) NSColor *gridSubKeyTextColor;           ///< Sub-key preview text color
+@property(nonatomic, assign) CGFloat cachedGridSubKeyFontSize;       ///< Cached sub-key font size
+@property(nonatomic, copy) NSString *cachedGridSubKeyFontFamily;     ///< Cached sub-key font family
+@property(nonatomic, strong) NSArray<NSString *> *gridSubKeyLabels;  ///< Labels for sub-key preview (next depth's keys)
+@property(nonatomic, assign) BOOL keyTimed;                          ///< Key timing counts this view's frames
+@property(nonatomic, assign) BOOL cursorIndicatorVisible;            ///< Draw virtual cursor indicator
+@property(nonatomic, assign) NSPoint cursorIndicatorPosition;        ///< Virtual cursor indicator center
+@property(nonatomic, strong) NSColor *cursorIndicatorFillColor;      ///< Virtual cursor indicator fill
+@property(nonatomic, copy) NSString *cursorIndicatorLabel;           ///< Virtual cursor indicator label (char)
+@property(nonatomic, strong) NSFont *cursorIndicatorFont;            ///< Virtual cursor indicator font
+@property(nonatomic, strong) NSColor *cursorIndicatorTextColor;      ///< Virtual cursor indicator text color
+@property(nonatomic, assign)
+    BOOL cursorIndicatorTransitionActive;  ///< Animate virtual pointer with recursive-grid transitions
+@property(nonatomic, assign) NSPoint cursorIndicatorFromPosition;  ///< Previous virtual pointer position
+@property(nonatomic, assign) NSPoint cursorIndicatorToPosition;    ///< Target virtual pointer position
+
+// Cached to cut allocations while drawing.
+@property(nonatomic, strong) NSColor *cachedGridTextColor;
+@property(nonatomic, strong) NSColor *cachedGridMatchedTextColor;
+
+// Reused string buffers, one per method so none is shared.
+@property(nonatomic, strong) NSMutableAttributedString *cachedHintAttributedString;  ///< Buffer for drawHint:
+@property(nonatomic, strong) NSMutableAttributedString *cachedHintMeasureString;     ///< Buffer for badgeRectForHint:
+@property(nonatomic, strong)
+    NSMutableAttributedString *cachedSearchInputAttributedString;  ///< Cached string buffer for search input drawing
+
+// NSFont is rebuilt only when family or size changes.
+@property(nonatomic, copy) NSString *cachedHintFontFamily;  ///< Last resolved hint font family
+@property(nonatomic, assign) CGFloat cachedHintFontSize;    ///< Last resolved hint font size
+@property(nonatomic, copy) NSString *cachedGridFontFamily;  ///< Last resolved grid font family
+@property(nonatomic, assign) CGFloat cachedGridFontSize;    ///< Last resolved grid font size
+
+/// Parsed colors keyed by normalized hex.
+@property(nonatomic, strong) NSCache *colorCache;
+
+// Layer tree, back to front: grid, hints, then the search input and cursor.
+@property(nonatomic, strong) NeruLayerDrawer *layerDrawer;
+@property(nonatomic, strong) CALayer *gridRoot;
+@property(nonatomic, strong) CALayer *hintRoot;
+@property(nonatomic, strong) CALayer *topRoot;
+@property(nonatomic, strong) CALayer *vimRoot;  ///< The vim surface, made on its first draw
+@property(nonatomic, strong) NSMutableArray<NeruCellLayer *> *cellLayers;
+@property(nonatomic, strong) NSMutableArray<NeruItemLayer *> *hintLayers;
+@property(nonatomic, strong) NeruItemLayer *searchInputLayer;
+@property(nonatomic, strong) NeruItemLayer *cursorIndicatorLayer;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, NeruGlyphSet *> *glyphSets;  ///< By font, color and scale
+
+// A signature change bumps its generation and redraws items drawn with the old
+// style.
+@property(nonatomic, copy) NSArray *hintStyleSignature;
+@property(nonatomic, assign) NSUInteger hintStyleGeneration;
+@property(nonatomic, copy) NSArray *gridStyleSignature;
+@property(nonatomic, assign) NSUInteger gridStyleGeneration;
+@property(nonatomic, copy) NSArray *searchInputStyleSignature;
+@property(nonatomic, assign) NSUInteger searchInputStyleGeneration;
+
+- (void)clearContent;
+
+- (void)applyStyle:(HintStyle)style;                                                   ///< Apply hint style
+- (NSColor *)colorFromHex:(NSString *)hexString defaultColor:(NSColor *)defaultColor;  ///< Color from hex string
+- (CALayer *)makeContainerLayer;                                           ///< A grouping layer added on top
+- (CGFloat)currentBackingScaleFactor;                                      ///< Current backing scale factor
+- (void)drawItemLayer:(NeruItemLayer *)layer inContext:(CGContextRef)ctx;  ///< Draw one item layer
+- (void)cancelGridTransition;                                              ///< Stop recursive-grid animation
+- (void)cancelCursorIndicatorTransition;                                   ///< Stop virtual pointer animation
+- (void)startGridTransitionToCells:(NSArray<GridCellItem *> *)cells
+                          duration:(CFTimeInterval)duration;  ///< Animate recursive-grid between states
+- (NSArray<GridCellItem *> *)interpolatedGridCellsForProgress:(CGFloat)progress;  ///< Snapshot animated cells
+- (CGFloat)currentGridTransitionProgress;   ///< Shared progress for grid/pointer animation
+- (NSPoint)currentCursorIndicatorPosition;  ///< Current virtual pointer position for drawing
+
+/// Resolve a font by PostScript or family name. Returns nil if neither works.
+- (NSFont *)resolveFont:(NSString *)name size:(CGFloat)size bold:(BOOL)bold;
+- (NSFont *)transitionFontForFamily:(NSString *)family size:(CGFloat)size;
+
+/// Resolve horizontal hint padding (-1 = auto based on font size).
+- (CGFloat)resolvedHintPaddingX;
+
+/// Resolve vertical hint padding (-1 = auto based on font size).
+- (CGFloat)resolvedHintPaddingY;
+@end
+
+@implementation NeruLayerDrawer
+
+- (id<CAAction>)actionForLayer:(CALayer *)layer forKey:(NSString *)event {
+	return (id<CAAction>)[NSNull null];
+}
+
+- (void)drawLayer:(CALayer *)layer inContext:(CGContextRef)ctx {
+	if (![layer isKindOfClass:[NeruItemLayer class]])
+		return;
+	[self.view drawItemLayer:(NeruItemLayer *)layer inContext:ctx];
+}
+
+@end
+
+#pragma mark - Overlay View Implementation
+
+@implementation OverlayView
+
+- (instancetype)initWithFrame:(NSRect)frame {
+	self = [super initWithFrame:frame];
+	if (self) {
+		// The view's layer draws nothing. Items are its sublayers.
+		[self setWantsLayer:YES];
+		self.layer.opaque = NO;
+		self.layer.backgroundColor = [[NSColor clearColor] CGColor];
+
+		_layerDrawer = [[NeruLayerDrawer alloc] init];
+		_layerDrawer.view = self;
+		_gridRoot = [self makeContainerLayer];
+		_hintRoot = [self makeContainerLayer];
+		_topRoot = [self makeContainerLayer];
+		_cellLayers = [NSMutableArray array];
+		_hintLayers = [NSMutableArray array];
+		_glyphSets = [NSMutableDictionary dictionary];
+
+		_colorCache = [[NSCache alloc] init];
+		_colorCache.countLimit = 64;
+
+		_hints = [NSMutableArray arrayWithCapacity:100];      // typical hint count
+		_gridCells = [NSMutableArray arrayWithCapacity:100];  // typical grid size
+
+		// Hint defaults
+		_hintFont = [NSFont boldSystemFontOfSize:kDefaultHintFontSize];
+		_hintTextColor = [NSColor blackColor];
+		_hintMatchedTextColor = [NSColor systemBlueColor];
+		_hintBackgroundColor = [[NSColor colorWithRed:1.0 green:0.84 blue:0.0 alpha:1.0] colorWithAlphaComponent:0.95];
+		_hintBorderColor = [NSColor blackColor];
+		_hintBoundaryBackgroundColor = [[NSColor systemBlueColor] colorWithAlphaComponent:0.08];
+		_hintBoundaryBorderColor = [[NSColor systemBlueColor] colorWithAlphaComponent:0.45];
+		_hintBorderRadius = -1.0;
+		_hintBorderWidth = 1.0;
+		_hintBoundaryHighlightEnabled = NO;
+		_hintBoundaryBorderWidth = 1.0;
+		_hintBoundaryBorderRadius = 4.0;
+		_hintPaddingX = -1.0;
+		_hintPaddingY = -1.0;
+		_searchInput = nil;
+		_searchInputFont = [NSFont systemFontOfSize:kDefaultHintFontSize];
+		_searchInputTextColor = [NSColor blackColor];
+		_searchInputBackgroundColor = [[NSColor colorWithRed:1.0 green:1.0 blue:1.0
+		                                               alpha:1.0] colorWithAlphaComponent:0.95];
+		_searchInputBorderColor = [NSColor blackColor];
+		_searchInputBorderRadius = -1.0;
+		_searchInputBorderWidth = 1.0;
+		_searchInputPaddingX = -1.0;
+		_searchInputPaddingY = -1.0;
+
+		// Grid defaults
+		_gridFont = [NSFont systemFontOfSize:kDefaultGridFontSize];
+		_gridTextColor = [NSColor colorWithWhite:0.2 alpha:1.0];
+		_gridMatchedTextColor = [NSColor colorWithRed:0.0 green:0.4 blue:1.0 alpha:1.0];
+		_gridBackgroundColor = [NSColor whiteColor];
+		_gridLabelBackgroundColor = [[NSColor colorWithRed:1.0 green:0.84 blue:0.0
+		                                             alpha:1.0] colorWithAlphaComponent:0.8];
+		_gridBorderColor = [NSColor colorWithWhite:0.7 alpha:1.0];
+		_gridBorderWidth = 1.0;
+		_gridDrawLabelBackground = NO;
+		_gridLabelBackgroundPaddingX = -1.0;
+		_gridLabelBackgroundPaddingY = -1.0;
+		_gridLabelBackgroundBorderRadius = -1.0;
+		_gridLabelBackgroundBorderWidth = 1.0;
+		_gridHideLabel = NO;
+		_gridTransitionHideLabel = NO;
+		_gridTransitionHideSubKeyPreview = NO;
+		_gridTransitionFontCache = [NSMutableDictionary dictionary];
+		_hideUnmatched = NO;
+		_cursorIndicatorVisible = NO;
+		_cursorIndicatorFillColor = [NSColor colorWithWhite:1.0 alpha:1.0];
+		_cursorIndicatorLabel = nil;
+		_cursorIndicatorFont = nil;
+		_cursorIndicatorTextColor = nil;
+		_cursorIndicatorTransitionActive = NO;
+		_cursorIndicatorFromPosition = NSZeroPoint;
+		_cursorIndicatorToPosition = NSZeroPoint;
+
+		_cachedGridTextColor = _gridTextColor;
+		_cachedGridMatchedTextColor = _gridMatchedTextColor;
+
+		_cachedHintAttributedString = [[NSMutableAttributedString alloc] initWithString:@""];
+		_cachedHintMeasureString = [[NSMutableAttributedString alloc] initWithString:@""];
+		_cachedSearchInputAttributedString = [[NSMutableAttributedString alloc] initWithString:@""];
+
+		// Match the defaults above.
+		_cachedHintFontFamily = nil;
+		_cachedHintFontSize = kDefaultHintFontSize;
+		_cachedGridFontFamily = nil;
+		_cachedGridFontSize = kDefaultGridFontSize;
+
+		_gridTransitionDuration = 0.18;
+		_gridTransitionStartTime = 0;
+		_gridTransitionActive = NO;
+	}
+	return self;
+}
+
+- (void)dealloc {
+	[self.gridTransitionTimer invalidate];
+	self.gridTransitionTimer = nil;
+}
+
+/// Make a contentless sublayer that groups items.
+- (CALayer *)makeContainerLayer {
+	CALayer *container = [CALayer layer];
+	container.delegate = self.layerDrawer;
+	[self.layer addSublayer:container];
+	return container;
+}
+
+- (BOOL)hasContent {
+	return [self.hints count] > 0 || [self.gridCells count] > 0 || self.searchInput || self.cursorIndicatorVisible;
+}
+
+- (void)clearContent {
+	BOOL hadContent = [self hasContent];
+	[self cancelGridTransition];
+	[self cancelCursorIndicatorTransition];
+	[self.hints removeAllObjects];
+	[self.gridCells removeAllObjects];
+	self.searchInput = nil;
+	self.cursorIndicatorVisible = NO;
+	self.cursorIndicatorLabel = nil;
+	self.cursorIndicatorFont = nil;
+	self.cursorIndicatorTextColor = nil;
+	[self.colorCache removeAllObjects];
+	[[self.cachedHintAttributedString mutableString] setString:@""];
+	[[self.cachedHintMeasureString mutableString] setString:@""];
+	[[self.cachedSearchInputAttributedString mutableString] setString:@""];
+	// Render now. AppKit skips hidden windows, so the layers would keep their
+	// bitmaps until the next show.
+	if (hadContent)
+		[self renderLayers];
+}
+
+/// Return the window's screen scale, falling back to mainScreen, then 1.0.
+- (CGFloat)currentBackingScaleFactor {
+	CGFloat scale = self.window.screen.backingScaleFactor;
+	if (scale == 0) {
+		scale = [NSScreen mainScreen].backingScaleFactor;
+	}
+	return scale > 0 ? scale : 1.0;
+}
+
+/// Redraw at the new scale when the view changes screens.
+- (void)viewDidChangeBackingProperties {
+	[super viewDidChangeBackingProperties];
+	[self setNeedsDisplay:YES];
+}
+
+/// Make AppKit call updateLayer for setNeedsDisplay:, so the view's layer gets
+/// no backing store.
+- (BOOL)wantsUpdateLayer {
+	return YES;
+}
+
+- (void)updateLayer {
+	[self renderLayers];
+}
+
+- (void)setNeedsDisplay:(BOOL)needsDisplay {
+	if (needsDisplay && self.keyTimed)
+		NeruKeyTimingRenderRequested();
+
+	[super setNeedsDisplay:needsDisplay];
+}
+
+- (void)cancelGridTransition {
+	[self.gridTransitionTimer invalidate];
+	self.gridTransitionTimer = nil;
+	self.gridTransitionActive = NO;
+	self.gridTransitionUseLinearEasing = NO;
+	self.transitionFromGridCells = nil;
+	self.transitionToGridCells = nil;
+}
+
+- (void)cancelCursorIndicatorTransition {
+	self.cursorIndicatorTransitionActive = NO;
+	self.cursorIndicatorFromPosition = NSZeroPoint;
+	self.cursorIndicatorToPosition = NSZeroPoint;
+}
+
+- (CGFloat)currentGridTransitionProgress {
+	if (!self.gridTransitionActive) {
+		return 1.0;
+	}
+
+	CGFloat duration = self.gridTransitionDuration > 0 ? self.gridTransitionDuration : 0.18;
+	CFTimeInterval elapsed = CACurrentMediaTime() - self.gridTransitionStartTime;
+	CGFloat rawProgress = MIN(MAX((CGFloat)(elapsed / duration), 0.0), 1.0);
+
+	if (self.gridTransitionUseLinearEasing) {
+		return rawProgress;
+	}
+
+	CAMediaTimingFunction *timingFunction =
+	    [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+	float controlPoints[8];
+	[timingFunction getControlPointAtIndex:1 values:&controlPoints[0]];
+	[timingFunction getControlPointAtIndex:2 values:&controlPoints[2]];
+	CGFloat t = rawProgress;
+	CGFloat oneMinusT = 1.0 - t;
+
+	return 3.0 * oneMinusT * oneMinusT * t * controlPoints[1] + 3.0 * oneMinusT * t * t * controlPoints[3] + t * t * t;
+}
+
+- (NSPoint)currentCursorIndicatorPosition {
+	if (!self.cursorIndicatorTransitionActive) {
+		return self.cursorIndicatorPosition;
+	}
+
+	CGFloat progress = [self currentGridTransitionProgress];
+
+	return NSMakePoint(
+	    self.cursorIndicatorFromPosition.x +
+	        (self.cursorIndicatorToPosition.x - self.cursorIndicatorFromPosition.x) * progress,
+	    self.cursorIndicatorFromPosition.y +
+	        (self.cursorIndicatorToPosition.y - self.cursorIndicatorFromPosition.y) * progress);
+}
+
+- (NSArray<GridCellItem *> *)interpolatedGridCellsForProgress:(CGFloat)progress {
+	NSArray<GridCellItem *> *fromCells = self.transitionFromGridCells ?: @[];
+	NSArray<GridCellItem *> *toCells = self.transitionToGridCells ?: @[];
+	NSUInteger count = MAX([fromCells count], [toCells count]);
+	if (count == 0) {
+		return @[];
+	}
+
+	CGRect fromBounds = CGRectNull;
+	for (GridCellItem *cell in fromCells) {
+		fromBounds = CGRectIsNull(fromBounds) ? cell.bounds : CGRectUnion(fromBounds, cell.bounds);
+	}
+
+	CGRect toBounds = CGRectNull;
+	for (GridCellItem *cell in toCells) {
+		toBounds = CGRectIsNull(toBounds) ? cell.bounds : CGRectUnion(toBounds, cell.bounds);
+	}
+
+	if (CGRectIsNull(fromBounds)) {
+		fromBounds = CGRectIsNull(toBounds) ? CGRectZero : toBounds;
+	}
+	if (CGRectIsNull(toBounds)) {
+		toBounds = fromBounds;
+	}
+
+	NSMutableArray<GridCellItem *> *cells = [NSMutableArray arrayWithCapacity:count];
+	for (NSUInteger idx = 0; idx < count; idx++) {
+		GridCellItem *fromCell = idx < [fromCells count] ? fromCells[idx] : nil;
+		GridCellItem *toCell = idx < [toCells count] ? toCells[idx] : nil;
+
+		CGRect startRect = fromCell ? fromCell.bounds : fromBounds;
+		CGRect endRect = toCell ? toCell.bounds : toBounds;
+
+		GridCellItem *cell = [[GridCellItem alloc] init];
+		cell.label = toCell ? toCell.label : fromCell.label;
+		cell.isMatched = toCell ? toCell.isMatched : fromCell.isMatched;
+		cell.isSubgrid = toCell ? toCell.isSubgrid : fromCell.isSubgrid;
+		cell.matchedPrefixLength = toCell ? toCell.matchedPrefixLength : fromCell.matchedPrefixLength;
+		cell.bounds = CGRectMake(
+		    startRect.origin.x + (endRect.origin.x - startRect.origin.x) * progress,
+		    startRect.origin.y + (endRect.origin.y - startRect.origin.y) * progress,
+		    startRect.size.width + (endRect.size.width - startRect.size.width) * progress,
+		    startRect.size.height + (endRect.size.height - startRect.size.height) * progress);
+		[cells addObject:cell];
+	}
+
+	return cells;
+}
+
+- (void)startGridTransitionToCells:(NSArray<GridCellItem *> *)cells duration:(CFTimeInterval)duration {
+	if ([cells count] == 0 || [self.gridCells count] == 0 || duration <= 0) {
+		[self cancelGridTransition];
+		[self cancelCursorIndicatorTransition];
+		self.gridCells = [cells mutableCopy];
+		[self setNeedsDisplay:YES];
+		return;
+	}
+
+	NSArray<GridCellItem *> *fromCells = nil;
+	NSPoint currentCursorPosition = NSZeroPoint;
+	BOOL shouldPreserveCursorPosition = self.cursorIndicatorVisible;
+	BOOL continuingFromActive = self.gridTransitionActive;
+	BOOL cellCountChanged = [cells count] != [self.gridCells count];
+	if (self.gridTransitionActive) {
+		CGFloat existingDuration = self.gridTransitionDuration > 0 ? self.gridTransitionDuration : 0.18;
+		CFTimeInterval elapsed = CACurrentMediaTime() - self.gridTransitionStartTime;
+		CGFloat progress = MIN(MAX((CGFloat)(elapsed / existingDuration), 0.0), 1.0);
+		fromCells = [self interpolatedGridCellsForProgress:progress];
+	} else {
+		fromCells = [self.gridCells copy];
+	}
+	if (shouldPreserveCursorPosition) {
+		currentCursorPosition = [self currentCursorIndicatorPosition];
+	}
+
+	if (cellCountChanged) {
+		CGRect sourceBounds = CGRectNull;
+		for (GridCellItem *cell in fromCells) {
+			sourceBounds = CGRectIsNull(sourceBounds) ? cell.bounds : CGRectUnion(sourceBounds, cell.bounds);
+		}
+		CGRect targetBounds = CGRectNull;
+		for (GridCellItem *cell in cells) {
+			targetBounds = CGRectIsNull(targetBounds) ? cell.bounds : CGRectUnion(targetBounds, cell.bounds);
+		}
+		if (CGRectIsNull(sourceBounds) || CGRectGetWidth(sourceBounds) <= 0 || CGRectGetHeight(sourceBounds) <= 0) {
+			sourceBounds = CGRectIsNull(targetBounds) ? CGRectZero : targetBounds;
+		}
+		if (CGRectIsNull(targetBounds) || CGRectGetWidth(targetBounds) <= 0 || CGRectGetHeight(targetBounds) <= 0) {
+			targetBounds = sourceBounds;
+		}
+
+		NSMutableArray<GridCellItem *> *syntheticFromCells = [NSMutableArray arrayWithCapacity:[cells count]];
+		for (GridCellItem *cell in cells) {
+			CGRect endRect = cell.bounds;
+			CGFloat relMinX = (CGRectGetMinX(endRect) - CGRectGetMinX(targetBounds)) / CGRectGetWidth(targetBounds);
+			CGFloat relMinY = (CGRectGetMinY(endRect) - CGRectGetMinY(targetBounds)) / CGRectGetHeight(targetBounds);
+			CGFloat relWidth = CGRectGetWidth(endRect) / CGRectGetWidth(targetBounds);
+			CGFloat relHeight = CGRectGetHeight(endRect) / CGRectGetHeight(targetBounds);
+			CGRect startRect = CGRectMake(
+			    CGRectGetMinX(sourceBounds) + relMinX * CGRectGetWidth(sourceBounds),
+			    CGRectGetMinY(sourceBounds) + relMinY * CGRectGetHeight(sourceBounds),
+			    relWidth * CGRectGetWidth(sourceBounds), relHeight * CGRectGetHeight(sourceBounds));
+
+			GridCellItem *fromCell = [[GridCellItem alloc] init];
+			fromCell.label = cell.label;
+			fromCell.isMatched = NO;
+			fromCell.isSubgrid = NO;
+			fromCell.matchedPrefixLength = 0;
+			fromCell.bounds = startRect;
+			[syntheticFromCells addObject:fromCell];
+		}
+		fromCells = syntheticFromCells;
+		continuingFromActive = NO;
+	}
+
+	[self cancelGridTransition];
+	if (shouldPreserveCursorPosition) {
+		self.cursorIndicatorPosition = currentCursorPosition;
+		[self cancelCursorIndicatorTransition];
+	}
+
+	self.transitionFromGridCells = fromCells;
+	self.transitionToGridCells = [cells copy];
+	self.gridCells = [cells mutableCopy];
+	self.gridTransitionDuration = duration;
+	self.gridTransitionStartTime = CACurrentMediaTime();
+	self.gridTransitionActive = YES;
+	self.gridTransitionUseLinearEasing = continuingFromActive;
+
+	__weak typeof(self) weakSelf = self;
+	self.gridTransitionTimer = [NSTimer timerWithTimeInterval:(1.0 / 120.0)
+	                                                  repeats:YES
+	                                                    block:^(__unused NSTimer *timer) {
+		                                                    OverlayView *strongSelf = weakSelf;
+		                                                    if (!strongSelf)
+			                                                    return;
+		                                                    [strongSelf setNeedsDisplay:YES];
+	                                                    }];
+	[[NSRunLoop mainRunLoop] addTimer:self.gridTransitionTimer forMode:NSRunLoopCommonModes];
+	[self setNeedsDisplay:YES];
+}
+
+/// Apply the hint style.
+/// @param style Hint style
+- (void)applyStyle:(HintStyle)style {
+	// Rebuild the font only when family or size changed.
+	CGFloat fontSize = style.fontSize > 0 ? style.fontSize : kDefaultHintFontSize;
+	NSString *fontFamily = nil;
+	if (style.fontFamily) {
+		fontFamily = [NSString stringWithUTF8String:style.fontFamily];
+		if (fontFamily.length == 0)
+			fontFamily = nil;
+	}
+
+	BOOL familyChanged =
+	    (fontFamily != self.cachedHintFontFamily && ![fontFamily isEqualToString:self.cachedHintFontFamily]);
+	if (familyChanged || fontSize != self.cachedHintFontSize) {
+		NSFont *font = fontFamily.length > 0 ? [self resolveFont:fontFamily size:fontSize bold:YES] : nil;
+		if (!font)
+			font = [NSFont boldSystemFontOfSize:fontSize];
+		self.hintFont = font;
+		self.cachedHintFontFamily = fontFamily;
+		self.cachedHintFontSize = fontSize;
+	}
+
+	NSColor *defaultBg = [[NSColor colorWithRed:1.0 green:0.84 blue:0.0 alpha:1.0] colorWithAlphaComponent:0.95];
+	NSColor *defaultText = [NSColor blackColor];
+	NSColor *defaultMatchedText = [NSColor systemBlueColor];
+	NSColor *defaultBorder = [NSColor blackColor];
+	NSColor *defaultBoundaryBackground = [[NSColor systemBlueColor] colorWithAlphaComponent:0.08];
+	NSColor *defaultBoundaryBorder = [[NSColor systemBlueColor] colorWithAlphaComponent:0.45];
+
+	NSString *backgroundHex = style.backgroundColor ? [NSString stringWithUTF8String:style.backgroundColor] : nil;
+	NSString *textHex = style.textColor ? [NSString stringWithUTF8String:style.textColor] : nil;
+	NSString *matchedTextHex = style.matchedTextColor ? [NSString stringWithUTF8String:style.matchedTextColor] : nil;
+	NSString *borderHex = style.borderColor ? [NSString stringWithUTF8String:style.borderColor] : nil;
+	NSString *boundaryBackgroundHex =
+	    style.boundaryBackgroundColor ? [NSString stringWithUTF8String:style.boundaryBackgroundColor] : nil;
+	NSString *boundaryBorderHex =
+	    style.boundaryBorderColor ? [NSString stringWithUTF8String:style.boundaryBorderColor] : nil;
+
+	self.hintBackgroundColor = [self colorFromHex:backgroundHex defaultColor:defaultBg];
+	self.hintTextColor = [self colorFromHex:textHex defaultColor:defaultText];
+	self.hintMatchedTextColor = [self colorFromHex:matchedTextHex defaultColor:defaultMatchedText];
+	self.hintBorderColor = [self colorFromHex:borderHex defaultColor:defaultBorder];
+	self.hintBoundaryBackgroundColor = [self colorFromHex:boundaryBackgroundHex defaultColor:defaultBoundaryBackground];
+	self.hintBoundaryBorderColor = [self colorFromHex:boundaryBorderHex defaultColor:defaultBoundaryBorder];
+
+	self.hintBorderRadius = style.borderRadius;
+	self.hintBorderWidth = style.borderWidth >= 0 ? style.borderWidth : 1.0;
+	self.hintPaddingX = style.paddingX;
+	self.hintPaddingY = style.paddingY;
+	self.hintBoundaryHighlightEnabled = style.boundaryHighlightEnabled ? YES : NO;
+	self.hintBoundaryBorderWidth = style.boundaryBorderWidth >= 0 ? style.boundaryBorderWidth : 1.0;
+	self.hintBoundaryBorderRadius = style.boundaryBorderRadius >= 0 ? style.boundaryBorderRadius : 4.0;
+}
+
+/// Parse a hex color, cached.
+/// @param hexString Hex color string
+/// @param defaultColor Default color
+/// @return NSColor instance
+- (NSColor *)colorFromHex:(NSString *)hexString defaultColor:(NSColor *)defaultColor {
+	if (!hexString || hexString.length == 0)
+		return defaultColor;
+
+	NSString *cleanString =
+	    [hexString stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+	if ([cleanString hasPrefix:@"#"])
+		cleanString = [cleanString substringFromIndex:1];
+	cleanString = [cleanString lowercaseString];
+
+	// Expand shorthand so cache keys match (f0a to ff00aa).
+	NSString *cacheKey = cleanString;
+	if (cacheKey.length == 3) {
+		cacheKey =
+		    [NSString stringWithFormat:@"%c%c%c%c%c%c", [cacheKey characterAtIndex:0], [cacheKey characterAtIndex:0],
+		                               [cacheKey characterAtIndex:1], [cacheKey characterAtIndex:1],
+		                               [cacheKey characterAtIndex:2], [cacheKey characterAtIndex:2]];
+	}
+
+	NSColor *cachedColor = [self.colorCache objectForKey:cacheKey];
+	if (cachedColor)
+		return cachedColor;
+
+	cleanString = cacheKey;
+	if (cleanString.length != 6 && cleanString.length != 8)
+		return defaultColor;
+
+	unsigned long long hexValue = 0;
+	NSScanner *scanner = [NSScanner scannerWithString:cleanString];
+	if (![scanner scanHexLongLong:&hexValue])
+		return defaultColor;
+
+	CGFloat alpha = 1.0;
+	if (cleanString.length == 8)
+		alpha = ((hexValue & 0xFF000000) >> 24) / 255.0;
+	CGFloat red = ((hexValue & 0x00FF0000) >> 16) / 255.0;
+	CGFloat green = ((hexValue & 0x0000FF00) >> 8) / 255.0;
+	CGFloat blue = (hexValue & 0x000000FF) / 255.0;
+
+	NSColor *result = [NSColor colorWithRed:red green:green blue:blue alpha:alpha];
+	[self.colorCache setObject:result forKey:cacheKey];
+	return result;
+}
+
+/// Return the font a recursive grid transition holds, cached by family and
+/// size so resolveFont:size:bold: runs once per size. Sizes are whole numbers
+/// up to the configured one, which bounds the cache.
+- (NSFont *)transitionFontForFamily:(NSString *)family size:(CGFloat)size {
+	NSString *key = [NSString stringWithFormat:@"%@|%.0f", family ?: @"", size];
+	NSFont *font = self.gridTransitionFontCache[key];
+	if (font)
+		return font;
+
+	if (family.length > 0)
+		font = [self resolveFont:family size:size bold:NO];
+	if (!font)
+		font = [NSFont systemFontOfSize:size];
+	self.gridTransitionFontCache[key] = font;
+	return font;
+}
+
+/// Resolve a font by PostScript name ("SFMono-Bold"), then by family name
+/// ("SF Mono") via NSFontManager.
+/// @param name Font name (PostScript or family)
+/// @param size Font size
+/// @param bold Whether to prefer a bold variant
+/// @return Resolved NSFont, or nil if the name cannot be resolved
+- (NSFont *)resolveFont:(NSString *)name size:(CGFloat)size bold:(BOOL)bold {
+	if (!name || name.length == 0)
+		return nil;
+
+	NSFontManager *fm = [NSFontManager sharedFontManager];
+
+	NSFont *font = [NSFont fontWithName:name size:size];
+	if (!font) {
+		NSFontTraitMask traits = bold ? NSBoldFontMask : 0;
+		NSInteger weight = bold ? 9 : 5;  // AppKit weights, 9 bold, 5 regular
+		font = [fm fontWithFamily:name traits:traits weight:weight size:size];
+	}
+
+	if (font && bold) {
+		// Either path can return a non-bold face ("SFMono-Regular", or Medium
+		// from the family lookup), so check the trait.
+		NSFontTraitMask actualTraits = [fm traitsOfFont:font];
+		if (!(actualTraits & NSBoldFontMask)) {
+			// convertFont:toHaveTrait: returns the font unchanged on failure, so
+			// re-check.
+			NSFont *boldFont = [fm convertFont:font toHaveTrait:NSBoldFontMask];
+			NSFontTraitMask boldTraits = [fm traitsOfFont:boldFont];
+			if (boldTraits & NSBoldFontMask) {
+				font = boldFont;
+			}
+		}
+	}
+
+	return font;
+}
+
+/// Return hintPaddingX, or a size from the font when it's negative.
+- (CGFloat)resolvedHintPaddingX {
+	return self.hintPaddingX >= 0.0 ? self.hintPaddingX : MAX(4.0, round(self.hintFont.pointSize * 0.4));
+}
+
+/// Return hintPaddingY, or a size from the font when it's negative.
+- (CGFloat)resolvedHintPaddingY {
+	return self.hintPaddingY >= 0.0 ? self.hintPaddingY : MAX(2.0, round(self.hintFont.pointSize * 0.2));
+}
+
+/// Whether a placement sits in the top row.
+- (BOOL)isTopHintPlacement:(HintPlacement)placement {
+	return placement == HintPlacementTop;
+}
+
+/// Whether a placement sits in the bottom row.
+- (BOOL)isBottomHintPlacement:(HintPlacement)placement {
+	return placement == HintPlacementBottom;
+}
+
+/// Whether this placement should draw an arrow.
+- (BOOL)shouldDrawArrowForPlacement:(HintPlacement)placement showArrow:(BOOL)showArrow {
+	return showArrow && ([self isTopHintPlacement:placement] || [self isBottomHintPlacement:placement]);
+}
+
+/// Compute the hint label frame in view coordinates.
+- (NSRect)hintRectForPlacement:(HintPlacement)placement
+                      position:(NSPoint)position
+                      boxWidth:(CGFloat)boxWidth
+                     boxHeight:(CGFloat)boxHeight
+                   arrowHeight:(CGFloat)arrowHeight
+                  screenHeight:(CGFloat)screenHeight {
+	CGFloat targetX = position.x;
+	CGFloat targetY = screenHeight - position.y;
+	CGFloat x = targetX - boxWidth / 2.0;
+	CGFloat y = targetY - boxHeight / 2.0;
+
+	switch (placement) {
+	case HintPlacementTop:
+		x = targetX - boxWidth / 2.0;
+		y = targetY + kHintArrowGap;
+		break;
+	case HintPlacementCenter:
+		x = targetX - boxWidth / 2.0;
+		y = targetY - boxHeight / 2.0;
+		break;
+	case HintPlacementBottom:
+		x = targetX - boxWidth / 2.0;
+		y = targetY - kHintArrowGap - arrowHeight - boxHeight;
+		break;
+	}
+
+	return NSMakeRect(x, y, boxWidth, boxHeight);
+}
+
+/// Build the badge path with its arrow.
+/// @param rect Tooltip rectangle
+/// @param arrowSize Arrow size
+/// @param elementCenterX Element center X
+/// @param elementCenterY Element center Y
+/// @return NSBezierPath instance
+- (NSBezierPath *)createTooltipPath:(NSRect)rect
+                          arrowSize:(CGFloat)arrowSize
+                     elementCenterX:(CGFloat)elementCenterX
+                     elementCenterY:(CGFloat)elementCenterY
+                          placement:(HintPlacement)placement {
+	// Body without the arrow.
+	NSRect bodyRect = rect;
+	BOOL topPlacement = [self isTopHintPlacement:placement];
+	BOOL bottomPlacement = [self isBottomHintPlacement:placement];
+	if (bottomPlacement) {
+		bodyRect = NSMakeRect(rect.origin.x, rect.origin.y, rect.size.width, rect.size.height - arrowSize);
+	} else if (topPlacement) {
+		bodyRect = NSMakeRect(rect.origin.x, rect.origin.y + arrowSize, rect.size.width, rect.size.height - arrowSize);
+	}
+
+	// -1 means auto pill.
+	CGFloat radius = self.hintBorderRadius >= 0.0 ? self.hintBorderRadius : MIN(bodyRect.size.height / 2.0, 6.0);
+
+	CGFloat arrowTipX = elementCenterX;
+	CGFloat arrowTipY = elementCenterY;
+	CGFloat arrowBaseY = bottomPlacement ? bodyRect.origin.y + bodyRect.size.height : bodyRect.origin.y;
+	CGFloat arrowWidth = arrowSize * kHintArrowWidthMultiplier;
+	CGFloat arrowLeft = arrowTipX - arrowWidth / 2;
+	CGFloat arrowRight = arrowTipX + arrowWidth / 2;
+
+	// Keep the arrow within the body.
+	CGFloat tooltipLeft = bodyRect.origin.x + radius;
+	CGFloat tooltipRight = bodyRect.origin.x + bodyRect.size.width - radius;
+	arrowLeft = MAX(arrowLeft, tooltipLeft);
+	arrowRight = MIN(arrowRight, tooltipRight);
+	arrowTipX = (arrowLeft + arrowRight) / 2;
+
+	NSBezierPath *path = [NSBezierPath bezierPath];
+	CGFloat minX = NSMinX(bodyRect);
+	CGFloat maxX = NSMaxX(bodyRect);
+	CGFloat minY = NSMinY(bodyRect);
+	CGFloat maxY = NSMaxY(bodyRect);
+
+	if (bottomPlacement) {
+		[path moveToPoint:NSMakePoint(minX + radius, minY)];
+		[path lineToPoint:NSMakePoint(maxX - radius, minY)];
+		[path appendBezierPathWithArcWithCenter:NSMakePoint(maxX - radius, minY + radius)
+		                                 radius:radius
+		                             startAngle:270.0
+		                               endAngle:360.0];
+		[path lineToPoint:NSMakePoint(maxX, maxY - radius)];
+		[path appendBezierPathWithArcWithCenter:NSMakePoint(maxX - radius, maxY - radius)
+		                                 radius:radius
+		                             startAngle:0.0
+		                               endAngle:90.0];
+		[path lineToPoint:NSMakePoint(arrowRight, maxY)];
+		[path lineToPoint:NSMakePoint(arrowTipX, arrowTipY)];
+		[path lineToPoint:NSMakePoint(arrowLeft, maxY)];
+		[path lineToPoint:NSMakePoint(minX + radius, maxY)];
+		[path appendBezierPathWithArcWithCenter:NSMakePoint(minX + radius, maxY - radius)
+		                                 radius:radius
+		                             startAngle:90.0
+		                               endAngle:180.0];
+		[path lineToPoint:NSMakePoint(minX, minY + radius)];
+		[path appendBezierPathWithArcWithCenter:NSMakePoint(minX + radius, minY + radius)
+		                                 radius:radius
+		                             startAngle:180.0
+		                               endAngle:270.0];
+	} else {
+		[path moveToPoint:NSMakePoint(minX + radius, minY)];
+		[path lineToPoint:NSMakePoint(arrowLeft, minY)];
+		[path lineToPoint:NSMakePoint(arrowTipX, arrowTipY)];
+		[path lineToPoint:NSMakePoint(arrowRight, minY)];
+		[path lineToPoint:NSMakePoint(maxX - radius, minY)];
+		[path appendBezierPathWithArcWithCenter:NSMakePoint(maxX - radius, minY + radius)
+		                                 radius:radius
+		                             startAngle:270.0
+		                               endAngle:360.0];
+		[path lineToPoint:NSMakePoint(maxX, maxY - radius)];
+		[path appendBezierPathWithArcWithCenter:NSMakePoint(maxX - radius, maxY - radius)
+		                                 radius:radius
+		                             startAngle:0.0
+		                               endAngle:90.0];
+		[path lineToPoint:NSMakePoint(minX + radius, maxY)];
+		[path appendBezierPathWithArcWithCenter:NSMakePoint(minX + radius, maxY - radius)
+		                                 radius:radius
+		                             startAngle:90.0
+		                               endAngle:180.0];
+		[path lineToPoint:NSMakePoint(minX, minY + radius)];
+		[path appendBezierPathWithArcWithCenter:NSMakePoint(minX + radius, minY + radius)
+		                                 radius:radius
+		                             startAngle:180.0
+		                               endAngle:270.0];
+	}
+	[path closePath];
+	return path;
+}
+
+#pragma mark - Layer Tree Rendering
+
+/// rect grown to whole device pixels so a layer there isn't resampled.
+static CGRect NeruPixelAlignedRect(CGRect rect, CGFloat scale) {
+	CGFloat minX = floor(CGRectGetMinX(rect) * scale) / scale;
+	CGFloat minY = floor(CGRectGetMinY(rect) * scale) / scale;
+	CGFloat maxX = ceil(CGRectGetMaxX(rect) * scale) / scale;
+	CGFloat maxY = ceil(CGRectGetMaxY(rect) * scale) / scale;
+	return CGRectMake(minX, minY, maxX - minX, maxY - minY);
+}
+
+/// Stroke rect's edge with a layer border. Core Animation draws borders inside
+/// bounds, so grow by half the width to center it on the edge like a path
+/// stroke.
+static void NeruPlaceStrokeLayer(CALayer *stroke, CGRect rect, CGFloat width, CGFloat radius, NSColor *color) {
+	if (width <= 0.0 || !color) {
+		stroke.hidden = YES;
+		return;
+	}
+	stroke.hidden = NO;
+	stroke.frame = CGRectInset(rect, -width / 2.0, -width / 2.0);
+	stroke.borderWidth = width;
+	stroke.borderColor = color.CGColor;
+	stroke.cornerRadius = radius > 0.0 ? radius + width / 2.0 : 0.0;
+}
+
+/// Bump generation when signature changes, so items drawn with the old style
+/// redraw.
+static NSUInteger NeruStyleGeneration(NSArray *signature, NSArray *__strong *last, NSUInteger generation) {
+	if ([signature isEqualToArray:*last])
+		return generation;
+	*last = [signature copy];
+	return generation + 1;
+}
+
+static id NeruOrNull(id object) { return object ?: [NSNull null]; }
+
+- (NeruItemLayer *)makeItemLayer:(NeruItemKind)kind scale:(CGFloat)scale {
+	NeruItemLayer *layer = [NeruItemLayer layer];
+	layer.kind = kind;
+	layer.delegate = self.layerDrawer;
+	layer.contentsScale = scale;
+	layer.anchorPoint = CGPointZero;
+	return layer;
+}
+
+- (CALayer *)makePlainLayer {
+	CALayer *layer = [CALayer layer];
+	layer.delegate = self.layerDrawer;
+	layer.anchorPoint = CGPointZero;
+	return layer;
+}
+
+/// Place an item layer over rect (view coordinates) in a parent at
+/// parentOrigin, redrawing when contents or pixels changed. Leave snap off for
+/// moving items, since redrawing every frame is costly and resampling is
+/// invisible.
+- (void)placeItemLayer:(NeruItemLayer *)layer
+                  rect:(CGRect)rect
+          parentOrigin:(CGPoint)parentOrigin
+                 scale:(CGFloat)scale
+                  snap:(BOOL)snap
+               changed:(BOOL)changed {
+	CGRect frame = snap ? NeruPixelAlignedRect(rect, scale) : rect;
+	CGRect drawnRect = CGRectOffset(rect, -frame.origin.x, -frame.origin.y);
+	if (layer.contentsScale != scale) {
+		layer.contentsScale = scale;
+		changed = YES;
+	}
+	if (changed || !CGRectEqualToRect(drawnRect, layer.drawnRect) ||
+	    !CGSizeEqualToSize(frame.size, layer.bounds.size)) {
+		layer.drawnRect = drawnRect;
+		[layer setNeedsDisplay];
+	}
+	layer.drawOrigin = frame.origin;
+	layer.frame = CGRectOffset(frame, -parentOrigin.x, -parentOrigin.y);
+	layer.hidden = NO;
+}
+
+/// Sync the layer tree with the view's state. AppKit calls this after
+/// setNeedsDisplay:, at most once per frame.
+- (void)renderLayers {
+	[CATransaction begin];
+	[CATransaction setDisableActions:YES];
+
+	if (self.gridTransitionActive) {
+		CGFloat duration = self.gridTransitionDuration > 0 ? self.gridTransitionDuration : 0.18;
+		CFTimeInterval elapsed = CACurrentMediaTime() - self.gridTransitionStartTime;
+		if (elapsed / duration >= 1.0) {
+			// The last frame is the settled one, target cells only, labels at
+			// their fitted size.
+			[self cancelGridTransition];
+			[self cancelCursorIndicatorTransition];
+		}
+	}
+
+	CGFloat scale = [self currentBackingScaleFactor];
+	[self renderGridAtScale:scale];
+	[self renderHintsAtScale:scale];
+	[self renderSearchInputAtScale:scale];
+	[self renderCursorIndicatorAtScale:scale];
+
+	[CATransaction commit];
+
+	if (self.keyTimed)
+		NeruKeyTimingFrameRendered([self hasContent]);
+}
+
+- (void)drawItemLayer:(NeruItemLayer *)layer inContext:(CGContextRef)ctx {
+	[NSGraphicsContext saveGraphicsState];
+	NSGraphicsContext *nsContext = [NSGraphicsContext graphicsContextWithCGContext:ctx flipped:NO];
+	[NSGraphicsContext setCurrentContext:nsContext];
+	CGContextTranslateCTM(ctx, -layer.drawOrigin.x, -layer.drawOrigin.y);
+
+	switch (layer.kind) {
+	case NeruItemKindHint:
+		[self drawHint:layer.item matchedPrefixLength:layer.matchedPrefixLength];
+		break;
+	case NeruItemKindText:
+		[layer.text drawAtPoint:layer.itemRect.origin
+		         withAttributes:@{NSFontAttributeName : layer.font, NSForegroundColorAttributeName : layer.color}];
+		break;
+	case NeruItemKindSearchInput:
+		[self drawSearchInput:layer.item];
+		break;
+	}
+
+	[NSGraphicsContext restoreGraphicsState];
+}
+
+#pragma mark - Hints
+
+/// Place one badge and one target highlight per hint. A typed prefix redraws
+/// only badges whose match changed.
+- (void)renderHintsAtScale:(CGFloat)scale {
+	NSArray *signature = @[
+		NeruOrNull(self.hintFont), NeruOrNull(self.hintTextColor), NeruOrNull(self.hintMatchedTextColor),
+		NeruOrNull(self.hintBackgroundColor), NeruOrNull(self.hintBorderColor), @(self.hintBorderRadius),
+		@(self.hintBorderWidth), @(self.hintPaddingX), @(self.hintPaddingY), @(self.bounds.size.height)
+	];
+	NSArray *last = self.hintStyleSignature;
+	self.hintStyleGeneration = NeruStyleGeneration(signature, &last, self.hintStyleGeneration);
+	self.hintStyleSignature = last;
+	NSUInteger generation = self.hintStyleGeneration;
+
+	NSUInteger count = [self.hints count];
+	while ([self.hintLayers count] > count) {
+		NeruItemLayer *layer = [self.hintLayers lastObject];
+		[layer.boundary removeFromSuperlayer];
+		[layer removeFromSuperlayer];
+		[self.hintLayers removeLastObject];
+	}
+
+	for (NSUInteger i = 0; i < count; i++) {
+		HintItem *hint = self.hints[i];
+		NeruItemLayer *layer = i < [self.hintLayers count] ? self.hintLayers[i] : [self addHintLayerAtScale:scale];
+		if ([hint.label length] == 0) {
+			layer.hidden = YES;
+			layer.boundary.hidden = YES;
+			continue;
+		}
+
+		BOOL changed = layer.item != hint || layer.matchedPrefixLength != hint.matchedPrefixLength ||
+		               layer.styleGeneration != generation;
+		if (changed) {
+			layer.item = hint;
+			layer.matchedPrefixLength = hint.matchedPrefixLength;
+			layer.styleGeneration = generation;
+			layer.itemRect = [self badgeRectForHint:hint];
+		}
+		[self placeItemLayer:layer rect:layer.itemRect parentOrigin:CGPointZero scale:scale snap:YES changed:changed];
+		[self placeBoundaryLayer:layer.boundary forHint:hint];
+	}
+}
+
+- (NeruItemLayer *)addHintLayerAtScale:(CGFloat)scale {
+	CALayer *boundary = [self makePlainLayer];
+	[boundary addSublayer:[self makePlainLayer]];
+	[self.hintRoot addSublayer:boundary];
+
+	NeruItemLayer *layer = [self makeItemLayer:NeruItemKindHint scale:scale];
+	layer.boundary = boundary;
+	[self.hintRoot addSublayer:layer];
+	[self.hintLayers addObject:layer];
+	return layer;
+}
+
+/// The target highlight is a filled, stroked rounded rect drawn from layer
+/// properties, so it needs no bitmap at any size.
+- (void)placeBoundaryLayer:(CALayer *)boundary forHint:(HintItem *)hint {
+	if (!self.hintBoundaryHighlightEnabled || hint.size.width <= 0.0 || hint.size.height <= 0.0) {
+		boundary.hidden = YES;
+		return;
+	}
+
+	CGRect rect = CGRectMake(
+	    hint.position.x - hint.size.width / 2.0, self.bounds.size.height - hint.position.y - hint.size.height / 2.0,
+	    hint.size.width, hint.size.height);
+	CGFloat radius = MIN(self.hintBoundaryBorderRadius, MIN(rect.size.width, rect.size.height) / 2.0);
+	boundary.hidden = NO;
+	boundary.frame = rect;
+	boundary.cornerRadius = radius;
+	boundary.backgroundColor = self.hintBoundaryBackgroundColor.CGColor;
+	NeruPlaceStrokeLayer(
+	    boundary.sublayers.firstObject, boundary.bounds, self.hintBoundaryBorderWidth, radius,
+	    self.hintBoundaryBorderColor);
+}
+
+/// Return the label in the hint font, colored for its matched prefix.
+- (NSMutableAttributedString *)hintStringForLabel:(NSString *)label
+                              matchedPrefixLength:(int)matchedPrefixLength
+                                           buffer:(NSMutableAttributedString *)buffer {
+	[[buffer mutableString] setString:label];
+	NSRange fullRange = NSMakeRange(0, [label length]);
+	[buffer setAttributes:@{NSFontAttributeName : self.hintFont, NSForegroundColorAttributeName : self.hintTextColor}
+	                range:fullRange];
+	if (matchedPrefixLength > 0 && matchedPrefixLength <= [label length]) {
+		[buffer addAttribute:NSForegroundColorAttributeName
+		               value:self.hintMatchedTextColor
+		               range:NSMakeRange(0, matchedPrefixLength)];
+	}
+	return buffer;
+}
+
+/// Return box and arrow geometry for a hint whose text measures textSize.
+- (NSRect)hintRectForHint:(HintItem *)hint
+                 textSize:(NSSize)textSize
+              arrowHeight:(CGFloat *)outArrowHeight
+                 boxWidth:(CGFloat *)outBoxWidth {
+	HintPlacement placement = (HintPlacement)hint.placement;
+	CGFloat paddingX = [self resolvedHintPaddingX];
+	CGFloat paddingY = [self resolvedHintPaddingY];
+	CGFloat arrowHeight =
+	    [self shouldDrawArrowForPlacement:placement showArrow:hint.showArrow] ? kHintArrowHeight : 0.0;
+	CGFloat contentWidth = textSize.width + (paddingX * 2);
+	CGFloat contentHeight = textSize.height + (paddingY * 2);
+	CGFloat boxWidth = MAX(contentWidth, contentHeight);
+	CGFloat boxHeight = contentHeight + arrowHeight;
+	// Flip bottom badges near the display edge, including their arrows.
+	if (placement == HintPlacementBottom &&
+	    self.bounds.size.height - hint.position.y < kHintArrowGap + arrowHeight + boxHeight + 2.0)
+		placement = HintPlacementTop;
+	if (outArrowHeight)
+		*outArrowHeight = arrowHeight;
+	if (outBoxWidth)
+		*outBoxWidth = boxWidth;
+	return [self hintRectForPlacement:placement
+	                         position:hint.position
+	                         boxWidth:boxWidth
+	                        boxHeight:boxHeight
+	                      arrowHeight:arrowHeight
+	                     screenHeight:self.bounds.size.height];
+}
+
+/// Return the badge's extent in view coordinates, stroke and arrow included.
+- (NSRect)badgeRectForHint:(HintItem *)hint {
+	NSMutableAttributedString *measureString = [self hintStringForLabel:hint.label
+	                                                matchedPrefixLength:0
+	                                                             buffer:self.cachedHintMeasureString];
+	CGFloat arrowHeight = 0.0;
+	NSRect hintRect = [self hintRectForHint:hint textSize:[measureString size] arrowHeight:&arrowHeight boxWidth:NULL];
+
+	// Half the border plus 1pt for antialiased edges.
+	CGFloat expand = ceil(self.hintBorderWidth / 2.0) + 1.0;
+	NSRect badgeRect = NSInsetRect(hintRect, -expand, -expand);
+	if (arrowHeight > 0.0) {
+		CGFloat targetY = self.bounds.size.height - hint.position.y;
+		badgeRect = NSUnionRect(badgeRect, NSMakeRect(hint.position.x - 1.0, targetY - 1.0, 2.0, 2.0));
+	}
+	return badgeRect;
+}
+
+/// Draw one hint's badge and label in view coordinates.
+- (void)drawHint:(HintItem *)hint matchedPrefixLength:(int)matchedPrefixLength {
+	NSMutableAttributedString *attrString = [self hintStringForLabel:hint.label
+	                                             matchedPrefixLength:matchedPrefixLength
+	                                                          buffer:self.cachedHintAttributedString];
+	NSSize textSize = [attrString size];
+	CGFloat arrowHeight = 0.0;
+	CGFloat boxWidth = 0.0;
+	NSRect hintRect = [self hintRectForHint:hint textSize:textSize arrowHeight:&arrowHeight boxWidth:&boxWidth];
+	HintPlacement placement = (HintPlacement)hint.placement;
+	if (placement == HintPlacementBottom && NSMinY(hintRect) > self.bounds.size.height - hint.position.y)
+		placement = HintPlacementTop;
+
+	CGFloat resolvedBorderRadius =
+	    self.hintBorderRadius >= 0.0 ? self.hintBorderRadius : MIN(hintRect.size.height / 2.0, 6.0);
+	NSBezierPath *path;
+	if (arrowHeight > 0.0) {
+		path = [self createTooltipPath:hintRect
+		                     arrowSize:arrowHeight
+		                elementCenterX:hint.position.x
+		                elementCenterY:self.bounds.size.height - hint.position.y
+		                     placement:placement];
+	} else {
+		path = [NSBezierPath bezierPathWithRoundedRect:hintRect
+		                                       xRadius:resolvedBorderRadius
+		                                       yRadius:resolvedBorderRadius];
+	}
+	[self.hintBackgroundColor setFill];
+	[path fill];
+	if (self.hintBorderWidth > 0) {
+		[self.hintBorderColor setStroke];
+		[path setLineWidth:self.hintBorderWidth];
+		[path stroke];
+	}
+
+	CGFloat textX = hintRect.origin.x + (boxWidth - textSize.width) / 2.0;
+	CGFloat textY = hintRect.origin.y + [self resolvedHintPaddingY];
+	if (arrowHeight > 0.0 && [self isTopHintPlacement:placement])
+		textY += arrowHeight;
+	[attrString drawAtPoint:NSMakePoint(textX, textY)];
+}
+
+#pragma mark - Search Input
+
+- (NSMutableAttributedString *)searchInputString:(SearchInputItem *)input {
+	NSMutableAttributedString *attrString = self.cachedSearchInputAttributedString;
+	NSString *query = input.query ?: @"";
+	NSString *display = [query length] > 0 ? [NSString stringWithFormat:@"/ %@", query] : @"/ Search hints";
+	if ([query length] > 0) {
+		display = [display stringByAppendingFormat:@"  %ld", (long)input.resultCount];
+	}
+	[[attrString mutableString] setString:display];
+	[attrString setAttributes:@{
+		NSFontAttributeName : self.searchInputFont,
+		NSForegroundColorAttributeName : self.searchInputTextColor
+	}
+	                    range:NSMakeRange(0, [display length])];
+	return attrString;
+}
+
+- (CGFloat)searchInputPaddingXResolved {
+	return self.searchInputPaddingX >= 0.0 ? self.searchInputPaddingX : MAX(8.0, self.searchInputFont.pointSize * 0.9);
+}
+
+- (CGFloat)searchInputPaddingYResolved {
+	return self.searchInputPaddingY >= 0.0 ? self.searchInputPaddingY : MAX(5.0, self.searchInputFont.pointSize * 0.5);
+}
+
+/// Return the search box for text of textSize, in view coordinates.
+- (NSRect)searchInputBoxRect:(SearchInputItem *)input textSize:(NSSize)textSize {
+	CGFloat width = MAX(input.width, textSize.width + [self searchInputPaddingXResolved] * 2.0);
+	CGFloat height = textSize.height + [self searchInputPaddingYResolved] * 2.0;
+	return NSMakeRect(input.position.x, self.bounds.size.height - input.position.y - height, width, height);
+}
+
+- (void)drawSearchInput:(SearchInputItem *)input {
+	NSMutableAttributedString *attrString = [self searchInputString:input];
+	NSRect boxRect = [self searchInputBoxRect:input textSize:[attrString size]];
+	CGFloat radius =
+	    self.searchInputBorderRadius >= 0.0 ? self.searchInputBorderRadius : MIN(boxRect.size.height / 2.0, 8.0);
+	NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:boxRect xRadius:radius yRadius:radius];
+
+	[self.searchInputBackgroundColor setFill];
+	[path fill];
+
+	if (self.searchInputBorderWidth > 0) {
+		[self.searchInputBorderColor setStroke];
+		[path setLineWidth:self.searchInputBorderWidth];
+		[path stroke];
+	}
+
+	[attrString drawAtPoint:NSMakePoint(
+	                            boxRect.origin.x + [self searchInputPaddingXResolved],
+	                            boxRect.origin.y + [self searchInputPaddingYResolved])];
+}
+
+- (void)renderSearchInputAtScale:(CGFloat)scale {
+	SearchInputItem *input = self.searchInput;
+	if (!input) {
+		[self.searchInputLayer removeFromSuperlayer];
+		self.searchInputLayer = nil;
+		return;
+	}
+
+	NSArray *signature = @[
+		NeruOrNull(self.searchInputFont), NeruOrNull(self.searchInputTextColor),
+		NeruOrNull(self.searchInputBackgroundColor), NeruOrNull(self.searchInputBorderColor),
+		@(self.searchInputBorderRadius), @(self.searchInputBorderWidth), @(self.searchInputPaddingX),
+		@(self.searchInputPaddingY), @(self.bounds.size.height)
+	];
+	NSArray *last = self.searchInputStyleSignature;
+	self.searchInputStyleGeneration = NeruStyleGeneration(signature, &last, self.searchInputStyleGeneration);
+	self.searchInputStyleSignature = last;
+
+	if (!self.searchInputLayer) {
+		self.searchInputLayer = [self makeItemLayer:NeruItemKindSearchInput scale:scale];
+		[self.topRoot insertSublayer:self.searchInputLayer atIndex:0];
+	}
+	NeruItemLayer *layer = self.searchInputLayer;
+	BOOL changed = layer.item != input || layer.styleGeneration != self.searchInputStyleGeneration;
+	if (changed) {
+		layer.item = input;
+		layer.styleGeneration = self.searchInputStyleGeneration;
+		NSRect boxRect = [self searchInputBoxRect:input textSize:[[self searchInputString:input] size]];
+		CGFloat expand = ceil(self.searchInputBorderWidth / 2.0) + 1.0;
+		layer.itemRect = NSInsetRect(boxRect, -expand, -expand);
+	}
+	[self placeItemLayer:layer rect:layer.itemRect parentOrigin:CGPointZero scale:scale snap:YES changed:changed];
+}
+
+#pragma mark - Cursor Indicator
+
+/// Place the virtual cursor indicator, the configured character centered on
+/// the pointer.
+- (void)renderCursorIndicatorAtScale:(CGFloat)scale {
+	if (!self.cursorIndicatorVisible || [self.cursorIndicatorLabel length] == 0) {
+		[self.cursorIndicatorLayer removeFromSuperlayer];
+		self.cursorIndicatorLayer = nil;
+		return;
+	}
+
+	if (!self.cursorIndicatorLayer) {
+		self.cursorIndicatorLayer = [self makeItemLayer:NeruItemKindText scale:scale];
+		[self.topRoot addSublayer:self.cursorIndicatorLayer];
+	}
+	NeruItemLayer *layer = self.cursorIndicatorLayer;
+	NSFont *font = self.cursorIndicatorFont ?: [NSFont systemFontOfSize:8.0];
+	NSColor *color = self.cursorIndicatorTextColor ?: [NSColor whiteColor];
+	BOOL changed = ![layer.text isEqualToString:self.cursorIndicatorLabel] || ![layer.font isEqual:font] ||
+	               ![layer.color isEqual:color];
+	if (changed) {
+		layer.text = self.cursorIndicatorLabel;
+		layer.font = font;
+		layer.color = color;
+		layer.textSize = [layer.text sizeWithAttributes:@{NSFontAttributeName : font}];
+	}
+
+	NSPoint position = [self currentCursorIndicatorPosition];
+	CGFloat centerY = self.bounds.size.height - position.y;
+	NSSize textSize = layer.textSize;
+	layer.itemRect =
+	    CGRectMake(position.x - textSize.width / 2.0, centerY - textSize.height / 2.0, textSize.width, textSize.height);
+	[self placeItemLayer:layer
+	                rect:layer.itemRect
+	        parentOrigin:CGPointZero
+	               scale:scale
+	                snap:!self.cursorIndicatorTransitionActive
+	             changed:changed];
+}
+
+#pragma mark - Glyph Labels
+
+/// Room for strokes and antialiasing past the line box.
+static const CGFloat kNeruGlyphPadding = 2.0;
+
+/// Layouts kept per glyph set. A dense grid has ~2,300 labels.
+static const NSUInteger kNeruTextLayoutCacheLimit = 4096;
+
+/// Glyph sets kept. A render uses at most three.
+static const NSUInteger kNeruGlyphSetLimit = 16;
+
+/// Cache key that's equal for equal colors.
+static NSString *NeruColorKey(NSColor *color) {
+	NSColor *rgb = [color colorUsingColorSpace:[NSColorSpace sRGBColorSpace]];
+	if (!rgb)
+		return [color description];
+	return [NSString stringWithFormat:@"%.4f,%.4f,%.4f,%.4f", rgb.redComponent, rgb.greenComponent, rgb.blueComponent,
+	                                  rgb.alphaComponent];
+}
+
+/// Return the shared glyph set for font, color and scale. Look it up once per
+/// style per render.
+- (NeruGlyphSet *)glyphSetForFont:(NSFont *)font color:(NSColor *)color scale:(CGFloat)scale {
+	if (!font || !color)
+		return nil;
+	NSString *key =
+	    [NSString stringWithFormat:@"%@|%.3f|%@|%.2f", font.fontName, font.pointSize, NeruColorKey(color), scale];
+	NeruGlyphSet *set = self.glyphSets[key];
+	if (!set) {
+		// Reloads and display changes make new sets. Drop all past the limit.
+		if ([self.glyphSets count] >= kNeruGlyphSetLimit)
+			[self.glyphSets removeAllObjects];
+		set = [[NeruGlyphSet alloc] init];
+		set.font = font;
+		set.color = color;
+		set.scale = scale;
+		set.glyphs = [NSMutableDictionary dictionary];
+		set.layouts = [[NSCache alloc] init];
+		set.layouts.countLimit = kNeruTextLayoutCacheLimit;
+		self.glyphSets[key] = set;
+	}
+	return set;
+}
+
+/// Return one character's image from set, drawn on first use.
+- (NeruGlyph *)glyph:(NSString *)character inSet:(NeruGlyphSet *)set {
+	NeruGlyph *glyph = set.glyphs[character];
+	if (glyph)
+		return glyph;
+
+	CGFloat scale = set.scale;
+	NSDictionary *attrs = @{NSFontAttributeName : set.font, NSForegroundColorAttributeName : set.color};
+	NSSize textSize = [character sizeWithAttributes:attrs];
+	size_t width = (size_t)ceil((textSize.width + kNeruGlyphPadding * 2.0) * scale);
+	size_t height = (size_t)ceil((textSize.height + kNeruGlyphPadding * 2.0) * scale);
+	CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+	CGContextRef ctx = CGBitmapContextCreate(
+	    NULL, width, height, 8, 0, space, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Host);
+	CGColorSpaceRelease(space);
+	if (!ctx)
+		return nil;
+
+	// Match the font smoothing of text drawn straight into a layer.
+	CGContextSetAllowsFontSmoothing(ctx, true);
+	CGContextSetShouldSmoothFonts(ctx, true);
+	CGContextScaleCTM(ctx, scale, scale);
+	[NSGraphicsContext saveGraphicsState];
+	[NSGraphicsContext setCurrentContext:[NSGraphicsContext graphicsContextWithCGContext:ctx flipped:NO]];
+	[character drawAtPoint:NSMakePoint(kNeruGlyphPadding, kNeruGlyphPadding) withAttributes:attrs];
+	[NSGraphicsContext restoreGraphicsState];
+	CGImageRef image = CGBitmapContextCreateImage(ctx);
+	CGContextRelease(ctx);
+	if (!image)
+		return nil;
+
+	glyph = [[NeruGlyph alloc] init];
+	glyph.image = (__bridge_transfer id)image;
+	glyph.size = CGSizeMake(width / scale, height / scale);
+	set.glyphs[character] = glyph;
+	return glyph;
+}
+
+/// Fill xs with the x of the glyph starting at each UTF-16 index of line, NAN
+/// where none starts.
+static void NeruGlyphStartsInLine(CTLineRef line, CGFloat *xs, NSUInteger length) {
+	for (NSUInteger i = 0; i < length; i++)
+		xs[i] = NAN;
+	for (id run in (__bridge NSArray *)CTLineGetGlyphRuns(line)) {
+		CTRunRef ctRun = (__bridge CTRunRef)run;
+		CFIndex count = CTRunGetGlyphCount(ctRun);
+		if (count <= 0)
+			continue;
+		CFIndex *indices = malloc(sizeof(CFIndex) * (size_t)count);
+		CGPoint *positions = malloc(sizeof(CGPoint) * (size_t)count);
+		CTRunGetStringIndices(ctRun, CFRangeMake(0, 0), indices);
+		CTRunGetPositions(ctRun, CFRangeMake(0, 0), positions);
+		for (CFIndex g = 0; g < count; g++) {
+			NSUInteger i = (NSUInteger)indices[g];
+			if (i < length && isnan(xs[i]))
+				xs[i] = positions[g].x;
+		}
+		free(indices);
+		free(positions);
+	}
+}
+
+/// text's layout from glyph starts xs. Pieces start where a glyph starts on a
+/// character boundary, so a ligature stays one piece.
+static NeruTextLayout *NeruLayoutFromGlyphStarts(NSString *text, const CGFloat *xs, NSSize size) {
+	CGFloat base = isnan(xs[0]) ? 0.0 : xs[0];
+	NSMutableArray<NSString *> *characters = [NSMutableArray arrayWithCapacity:[text length]];
+	NSMutableArray<NSNumber *> *locations = [NSMutableArray arrayWithCapacity:[text length]];
+	NSMutableArray<NSNumber *> *offsets = [NSMutableArray arrayWithCapacity:[text length]];
+	[text enumerateSubstringsInRange:NSMakeRange(0, [text length])
+	                         options:NSStringEnumerationByComposedCharacterSequences
+	                      usingBlock:^(NSString *substring, NSRange range, NSRange enclosingRange, BOOL *stop) {
+		                      CGFloat x = xs[range.location];
+		                      if ([characters count] > 0 && isnan(x)) {
+			                      NSUInteger last = [characters count] - 1;
+			                      characters[last] = [characters[last] stringByAppendingString:substring];
+			                      return;
+		                      }
+		                      [characters addObject:substring];
+		                      [locations addObject:@(range.location)];
+		                      [offsets addObject:@(isnan(x) ? 0.0 : x - base)];
+	                      }];
+
+	NeruTextLayout *layout = [[NeruTextLayout alloc] init];
+	layout.size = size;
+	layout.characters = characters;
+	layout.locations = locations;
+	layout.offsets = offsets;
+	return layout;
+}
+
+/// Return text's layout in set's font, measured on first use.
+- (NeruTextLayout *)layoutOfText:(NSString *)text inSet:(NeruGlyphSet *)set {
+	NeruTextLayout *layout = [set.layouts objectForKey:text];
+	if (layout)
+		return layout;
+
+	NSAttributedString *line = [[NSAttributedString alloc] initWithString:text
+	                                                           attributes:@{NSFontAttributeName : set.font}];
+	CTLineRef ctLine = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)line);
+	NSUInteger length = [text length];
+	NSUInteger slots = MAX(length, (NSUInteger)1);
+	CGFloat *xs = malloc(sizeof(CGFloat) * slots);
+	NeruGlyphStartsInLine(ctLine, xs, slots);
+	layout = NeruLayoutFromGlyphStarts(text, xs, [line size]);
+	free(xs);
+	CFRelease(ctLine);
+
+	[set.layouts setObject:layout forKey:text];
+	return layout;
+}
+
+/// Lay out all uncached texts in a single line, since a line per label
+/// dominated a grid's first render. Non-ASCII texts get their own line because
+/// a fallback font can change line height.
+- (void)prepareLayoutsOfTexts:(NSArray<NSString *> *)texts inSet:(NeruGlyphSet *)set {
+	NSMutableArray<NSString *> *pending = [NSMutableArray arrayWithCapacity:[texts count]];
+	NSMutableSet<NSString *> *seen = [NSMutableSet setWithCapacity:[texts count]];
+	for (NSString *text in texts) {
+		if ([text length] == 0 || [seen containsObject:text] || [set.layouts objectForKey:text] ||
+		    ![text canBeConvertedToEncoding:NSASCIIStringEncoding])
+			continue;
+		[seen addObject:text];
+		[pending addObject:text];
+	}
+	if ([pending count] < 2)
+		return;
+
+	// A zero-width space joins no kerning pair or ligature, so each text lays
+	// out as if alone.
+	NSString *joined = [pending componentsJoinedByString:@"\u200B"];
+	NSAttributedString *line = [[NSAttributedString alloc] initWithString:joined
+	                                                           attributes:@{NSFontAttributeName : set.font}];
+	CTLineRef ctLine = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)line);
+	NSUInteger length = [joined length];
+	CGFloat *xs = malloc(sizeof(CGFloat) * (length + 1));
+	NeruGlyphStartsInLine(ctLine, xs, length);
+	xs[length] = CTLineGetTypographicBounds(ctLine, NULL, NULL, NULL);
+	// ASCII texts in one font share a line height, so measure one like
+	// layoutOfText:inSet: does.
+	CGFloat height = [[[NSAttributedString alloc] initWithString:[pending firstObject]
+	                                                  attributes:@{NSFontAttributeName : set.font}] size]
+	                     .height;
+
+	NSUInteger start = 0;
+	for (NSString *text in pending) {
+		NSUInteger end = start + [text length];
+		if (!isnan(xs[start]) && !isnan(xs[end])) {
+			NSSize size = NSMakeSize(xs[end] - xs[start], height);
+			[set.layouts setObject:NeruLayoutFromGlyphStarts(text, xs + start, size) forKey:text];
+		}
+		start = end + 1;
+	}
+	free(xs);
+	CFRelease(ctLine);
+}
+
+- (NeruLabelLayer *)makeLabelLayer {
+	NeruLabelLayer *label = [NeruLabelLayer layer];
+	label.delegate = self.layerDrawer;
+	label.anchorPoint = CGPointZero;
+	label.glyphLayers = [NSMutableArray array];
+	return label;
+}
+
+/// Set a label's text, the first matchedPrefixLength characters from
+/// matchedGlyphs and the rest from glyphs. Glyphs swap only on change.
+- (void)setLabel:(NeruLabelLayer *)label
+                   text:(NSString *)text
+                 glyphs:(NeruGlyphSet *)glyphs
+          matchedGlyphs:(NeruGlyphSet *)matchedGlyphs
+    matchedPrefixLength:(int)matchedPrefixLength {
+	NeruTextLayout *layout = [self layoutOfText:text inSet:glyphs];
+	if (label.layout == layout && label.glyphSet == glyphs && label.matchedGlyphSet == matchedGlyphs &&
+	    label.matchedPrefixLength == matchedPrefixLength)
+		return;
+	label.layout = layout;
+	label.glyphSet = glyphs;
+	label.matchedGlyphSet = matchedGlyphs;
+	label.matchedPrefixLength = matchedPrefixLength;
+
+	NSUInteger count = [layout.characters count];
+	while ([label.glyphLayers count] > count) {
+		[[label.glyphLayers lastObject] removeFromSuperlayer];
+		[label.glyphLayers removeLastObject];
+	}
+	while ([label.glyphLayers count] < count) {
+		CALayer *glyphLayer = [self makePlainLayer];
+		[label addSublayer:glyphLayer];
+		[label.glyphLayers addObject:glyphLayer];
+	}
+
+	BOOL prefixInRange = matchedGlyphs && matchedPrefixLength > 0 && matchedPrefixLength <= [text length];
+	for (NSUInteger k = 0; k < count; k++) {
+		BOOL matched = prefixInRange && [layout.locations[k] intValue] < matchedPrefixLength;
+		NeruGlyphSet *set = matched ? matchedGlyphs : glyphs;
+		NeruGlyph *glyph = [self glyph:layout.characters[k] inSet:set];
+		CALayer *glyphLayer = label.glyphLayers[k];
+		glyphLayer.contents = glyph.image;
+		glyphLayer.contentsScale = set.scale;
+		glyphLayer.bounds = CGRectMake(0, 0, glyph.size.width, glyph.size.height);
+	}
+}
+
+/// Place a label with its line box at textOrigin (view coordinates), over a
+/// rounded badge at badgeRect if it has one.
+- (void)placeLabel:(NeruLabelLayer *)label
+          textOrigin:(CGPoint)textOrigin
+           badgeRect:(NSRect)badgeRect
+           badgeFill:(NSColor *)badgeFill
+         badgeBorder:(NSColor *)badgeBorder
+    badgeBorderWidth:(CGFloat)badgeBorderWidth
+         badgeRadius:(CGFloat)badgeRadius
+        parentOrigin:(CGPoint)parentOrigin
+               scale:(CGFloat)scale
+                snap:(BOOL)snap {
+	NSSize textSize = label.layout.size;
+	NSRect textRect = NSMakeRect(textOrigin.x, textOrigin.y, textSize.width, textSize.height);
+	NSRect rect = NSIsEmptyRect(badgeRect) ? textRect : NSUnionRect(textRect, badgeRect);
+	CGRect frame = snap ? NeruPixelAlignedRect(rect, scale) : rect;
+	label.frame = CGRectOffset(frame, -parentOrigin.x, -parentOrigin.y);
+	label.hidden = NO;
+
+	if (NSIsEmptyRect(badgeRect)) {
+		label.badge.hidden = YES;
+	} else {
+		if (!label.badge) {
+			label.badge = [self makePlainLayer];
+			[label insertSublayer:label.badge atIndex:0];
+		}
+		// The stroke sits inside the badge, like a layer border.
+		label.badge.hidden = NO;
+		label.badge.frame = CGRectOffset(badgeRect, -frame.origin.x, -frame.origin.y);
+		label.badge.backgroundColor = badgeFill.CGColor;
+		label.badge.cornerRadius = badgeRadius;
+		label.badge.borderWidth = badgeBorder ? MAX(badgeBorderWidth, 0.0) : 0.0;
+		label.badge.borderColor = badgeBorder.CGColor;
+	}
+
+	NSUInteger count = [label.glyphLayers count];
+	for (NSUInteger k = 0; k < count; k++) {
+		CGPoint origin = CGPointMake(
+		    textOrigin.x + [label.layout.offsets[k] doubleValue] - kNeruGlyphPadding, textOrigin.y - kNeruGlyphPadding);
+		if (snap)
+			origin = CGPointMake(round(origin.x * scale) / scale, round(origin.y * scale) / scale);
+		CALayer *glyphLayer = label.glyphLayers[k];
+		glyphLayer.position = CGPointMake(origin.x - frame.origin.x, origin.y - frame.origin.y);
+	}
+}
+
+#pragma mark - Grid
+
+/// Return the rect a cell border strokes, in view coordinates. Odd widths shift
+/// half a point to cover whole pixels, and right and bottom screen edges pull
+/// in so the stroke isn't clipped.
+- (NSRect)gridBorderRectForCellRect:(NSRect)cellRect screenWidth:(CGFloat)screenWidth {
+	NSRect borderRect = cellRect;
+	if ((int)self.gridBorderWidth % 2 == 1) {
+		borderRect = NSOffsetRect(cellRect, 0.5, -0.5);
+	}
+	if (NSMaxX(cellRect) >= screenWidth) {
+		borderRect.size.width -= 1.0;
+	}
+	if (NSMinY(cellRect) <= 0) {
+		borderRect.origin.y += ceil(self.gridBorderWidth / 2.0);
+		borderRect.size.height -= ceil(self.gridBorderWidth / 2.0);
+	}
+	return borderRect;
+}
+
+/// Return the label's badge rect in cellRect, or NSZeroRect for plain text (no
+/// badge configured, or the cell is too small).
+- (NSRect)gridBadgeRectInCellRect:(NSRect)cellRect textSize:(NSSize)textSize font:(NSFont *)font {
+	if (!self.gridDrawLabelBackground)
+		return NSZeroRect;
+
+	// Clamp the badge to the cell. Too small means plain text.
+	CGFloat maxBadgeWidth = MAX(0.0, cellRect.size.width - 4.0);
+	CGFloat maxBadgeHeight = MAX(0.0, cellRect.size.height - 4.0);
+	if (maxBadgeWidth <= 0.0 || maxBadgeHeight <= 0.0)
+		return NSZeroRect;
+
+	CGFloat horizontalPadding = self.gridLabelBackgroundPaddingX >= 0.0 ? self.gridLabelBackgroundPaddingX
+	                                                                    : MAX(4.0, round(font.pointSize * 0.4));
+	CGFloat verticalPadding = self.gridLabelBackgroundPaddingY >= 0.0 ? self.gridLabelBackgroundPaddingY
+	                                                                  : MAX(2.0, round(font.pointSize * 0.2));
+	CGFloat badgeWidth = MAX(textSize.width + (horizontalPadding * 2.0), textSize.height + (verticalPadding * 2.0));
+	CGFloat badgeHeight = textSize.height + (verticalPadding * 2.0);
+	badgeWidth = MIN(badgeWidth, maxBadgeWidth);
+	badgeHeight = MIN(badgeHeight, maxBadgeHeight);
+	return NSMakeRect(
+	    cellRect.origin.x + (cellRect.size.width - badgeWidth) / 2.0,
+	    cellRect.origin.y + (cellRect.size.height - badgeHeight) / 2.0, badgeWidth, badgeHeight);
+}
+
+- (NeruCellLayer *)addCellLayer {
+	NeruCellLayer *cell = [NeruCellLayer layer];
+	cell.delegate = self.layerDrawer;
+	cell.anchorPoint = CGPointZero;
+	cell.border = [self makePlainLayer];
+	[cell addSublayer:cell.border];
+	cell.subKeys = [NSMutableArray array];
+	[self.gridRoot addSublayer:cell];
+	[self.cellLayers addObject:cell];
+	return cell;
+}
+
+/// Recolor a placed cell when its match state changes: fill, border, badge
+/// and matched glyphs.
+- (void)recolorGridCell:(NeruCellLayer *)cell
+              isMatched:(BOOL)isMatched
+    matchedPrefixLength:(int)matchedPrefixLength
+                 glyphs:(NeruGlyphSet *)glyphs
+          matchedGlyphs:(NeruGlyphSet *)matchedGlyphs
+                   fill:(CGColorRef)fill
+                 border:(CGColorRef)border {
+	cell.backgroundColor = fill;
+	cell.border.borderColor = border;
+
+	NeruLabelLayer *label = cell.label;
+	if (!label || label.hidden)
+		return;
+	[self setLabel:label
+	                   text:cell.placedLabel
+	                 glyphs:glyphs
+	          matchedGlyphs:matchedGlyphs
+	    matchedPrefixLength:(isMatched ? matchedPrefixLength : 0)];
+	label.badge.borderColor = border;
+}
+
+/// Center a grid label in cellRect (view coordinates), on a badge if
+/// configured. Hide it when there's nothing to draw.
+- (NeruLabelLayer *)placeGridLabel:(NeruLabelLayer *)label
+                              text:(NSString *)text
+                            inCell:(NeruCellLayer *)cell
+                          cellRect:(NSRect)cellRect
+                      parentOrigin:(CGPoint)parentOrigin
+                            glyphs:(NeruGlyphSet *)glyphs
+                     matchedGlyphs:(NeruGlyphSet *)matchedGlyphs
+                         isMatched:(BOOL)isMatched
+               matchedPrefixLength:(int)matchedPrefixLength
+                           opacity:(CGFloat)opacity
+                             scale:(CGFloat)scale
+                              snap:(BOOL)snap {
+	if ([text length] == 0 || !glyphs || opacity <= 0.0) {
+		label.hidden = YES;
+		return label;
+	}
+	if (!label) {
+		label = [self makeLabelLayer];
+		label.zPosition = 2;
+		[cell addSublayer:label];
+	}
+
+	[self setLabel:label
+	                   text:text
+	                 glyphs:glyphs
+	          matchedGlyphs:matchedGlyphs
+	    matchedPrefixLength:(isMatched ? matchedPrefixLength : 0)];
+
+	NSSize textSize = label.layout.size;
+	NSRect badgeRect = [self gridBadgeRectInCellRect:cellRect textSize:textSize font:glyphs.font];
+	NSRect centerIn = NSIsEmptyRect(badgeRect) ? cellRect : badgeRect;
+	CGPoint textOrigin = CGPointMake(
+	    centerIn.origin.x + (centerIn.size.width - textSize.width) / 2.0,
+	    centerIn.origin.y + (centerIn.size.height - textSize.height) / 2.0);
+	CGFloat maxRadius = MIN(badgeRect.size.width, badgeRect.size.height) / 2.0;
+	CGFloat radius = self.gridLabelBackgroundBorderRadius >= 0.0 ? MIN(self.gridLabelBackgroundBorderRadius, maxRadius)
+	                                                             : MIN(badgeRect.size.height / 2.0, 6.0);
+	[self placeLabel:label
+	          textOrigin:textOrigin
+	           badgeRect:badgeRect
+	           badgeFill:(self.gridLabelBackgroundColor ?: self.gridBackgroundColor)badgeBorder
+	                    :(isMatched && self.gridMatchedBorderColor ? self.gridMatchedBorderColor : self.gridBorderColor)
+	    badgeBorderWidth:self.gridLabelBackgroundBorderWidth
+	         badgeRadius:radius
+	        parentOrigin:parentOrigin
+	               scale:scale
+	                snap:snap];
+	label.opacity = opacity;
+	return label;
+}
+
+/// Place the mini next-depth key grid in a cell. With odd cols and rows the
+/// center label is skipped so it doesn't sit under the cell's own label.
+- (void)placeSubKeyPreviewInCell:(NeruCellLayer *)cell
+                        cellRect:(NSRect)cellRect
+                    parentOrigin:(CGPoint)parentOrigin
+                          glyphs:(NeruGlyphSet *)glyphs
+                           scale:(CGFloat)scale
+                            snap:(BOOL)snap {
+	int cols = self.gridSubKeyCols;
+	int rows = self.gridSubKeyRows;
+	NSArray<NSString *> *labels = self.gridSubKeyLabels;
+	NSUInteger used = 0;
+
+	// Labels must hold exactly cols*rows keys.
+	if (glyphs && cols > 0 && rows > 0 && [labels count] == (NSUInteger)(cols * rows)) {
+		CGFloat subCellWidth = cellRect.size.width / cols;
+		CGFloat subCellHeight = cellRect.size.height / rows;
+		NSUInteger centerIdx =
+		    (cols % 2 == 1 && rows % 2 == 1) ? (NSUInteger)((rows / 2) * cols + (cols / 2)) : NSNotFound;
+
+		for (int row = 0; row < rows; row++) {
+			for (int col = 0; col < cols; col++) {
+				NSUInteger idx = (NSUInteger)(row * cols + col);
+				NSString *subLabel = labels[idx];
+				if (idx == centerIdx || [subLabel length] == 0)
+					continue;
+
+				NeruLabelLayer *label = used < [cell.subKeys count] ? cell.subKeys[used] : nil;
+				if (!label) {
+					label = [self makeLabelLayer];
+					label.zPosition = 1;
+					[cell addSublayer:label];
+					[cell.subKeys addObject:label];
+				}
+				used++;
+
+				[self setLabel:label text:subLabel glyphs:glyphs matchedGlyphs:nil matchedPrefixLength:0];
+
+				// Row 0 is the cell top, the larger Y here.
+				CGFloat subOriginX = cellRect.origin.x + col * subCellWidth;
+				CGFloat subOriginY = cellRect.origin.y + (rows - 1 - row) * subCellHeight;
+				NSSize textSize = label.layout.size;
+				[self placeLabel:label
+				          textOrigin:CGPointMake(
+				                         subOriginX + (subCellWidth - textSize.width) / 2.0,
+				                         subOriginY + (subCellHeight - textSize.height) / 2.0)
+				           badgeRect:NSZeroRect
+				           badgeFill:nil
+				         badgeBorder:nil
+				    badgeBorderWidth:0.0
+				         badgeRadius:0.0
+				        parentOrigin:parentOrigin
+				               scale:scale
+				                snap:snap];
+			}
+		}
+	}
+
+	while ([cell.subKeys count] > used) {
+		[[cell.subKeys lastObject] removeFromSuperlayer];
+		[cell.subKeys removeLastObject];
+	}
+}
+
+/// Place one layer per grid cell. Mid-transition, cells are interpolated,
+/// unmatched and cross-fade labels. Otherwise unchanged cells are skipped.
+- (void)renderGridAtScale:(CGFloat)scale {
+	// recursivegrid.Style.LabelFontSizeIn decides label fit and size, including
+	// the size a transition holds. Nothing is measured against the interpolated
+	// rect here.
+	BOOL inTransition = self.gridTransitionActive;
+	BOOL hideLabel = inTransition ? self.gridTransitionHideLabel : self.gridHideLabel;
+	NSFont *labelFont = (inTransition && self.gridTransitionFont) ? self.gridTransitionFont : self.gridFont;
+	BOOL drawSubKeys = self.gridDrawSubKeyPreview && !(inTransition && self.gridTransitionHideSubKeyPreview);
+	NSFont *subKeyFont =
+	    (inTransition && self.gridTransitionSubKeyFont) ? self.gridTransitionSubKeyFont : self.gridSubKeyFont;
+
+	NSArray<GridCellItem *> *fromCells = inTransition ? (self.transitionFromGridCells ?: @[]) : nil;
+	NSArray<GridCellItem *> *toCells = inTransition ? (self.transitionToGridCells ?: @[]) : self.gridCells;
+	NSUInteger count = inTransition ? MAX([fromCells count], [toCells count]) : [toCells count];
+
+	// An empty grid hides its cells and keeps them, since the next activation
+	// usually shows the same ones. Check this before the style signature,
+	// because the 1x1 hidden size would mark every cell changed on next show.
+	self.gridRoot.hidden = count == 0;
+	if (count == 0)
+		return;
+
+	NSArray *signature = @[
+		NeruOrNull(self.cachedGridTextColor),
+		NeruOrNull(self.cachedGridMatchedTextColor),
+		NeruOrNull(self.gridLabelBackgroundColor),
+		NeruOrNull(self.gridBackgroundColor),
+		NeruOrNull(self.gridMatchedBackgroundColor),
+		NeruOrNull(self.gridMatchedBorderColor),
+		NeruOrNull(self.gridBorderColor),
+		@(self.gridBorderWidth),
+		@(self.gridDrawLabelBackground),
+		@(self.gridLabelBackgroundPaddingX),
+		@(self.gridLabelBackgroundPaddingY),
+		@(self.gridLabelBackgroundBorderRadius),
+		@(self.gridLabelBackgroundBorderWidth),
+		NeruOrNull(labelFont),
+		@(hideLabel),
+		@(drawSubKeys),
+		NeruOrNull(subKeyFont),
+		NeruOrNull(self.gridSubKeyTextColor),
+		NeruOrNull(self.gridSubKeyLabels),
+		@(self.gridSubKeyCols),
+		@(self.gridSubKeyRows),
+		@(scale),
+		@(self.bounds.size.width),
+		@(self.bounds.size.height)
+	];
+	NSArray *last = self.gridStyleSignature;
+	self.gridStyleGeneration = NeruStyleGeneration(signature, &last, self.gridStyleGeneration);
+	self.gridStyleSignature = last;
+	NSUInteger generation = self.gridStyleGeneration;
+	NeruGlyphSet *glyphs = [self glyphSetForFont:labelFont color:self.cachedGridTextColor scale:scale];
+	NeruGlyphSet *matchedGlyphs = [self glyphSetForFont:labelFont color:self.cachedGridMatchedTextColor scale:scale];
+	NeruGlyphSet *subKeyGlyphs =
+	    drawSubKeys ? [self glyphSetForFont:subKeyFont color:self.gridSubKeyTextColor scale:scale] : nil;
+
+	// At the first uncached label, lay out it and all later ones in one line.
+	// Transitions have few labels and go one at a time.
+	BOOL layoutsPrepared = inTransition || !glyphs;
+	CGFloat progress = inTransition ? [self currentGridTransitionProgress] : 1.0;
+	CGRect fromBounds = CGRectNull;
+	CGRect toBounds = CGRectNull;
+	if (inTransition) {
+		for (GridCellItem *cell in fromCells)
+			fromBounds = CGRectIsNull(fromBounds) ? cell.bounds : CGRectUnion(fromBounds, cell.bounds);
+		for (GridCellItem *cell in toCells)
+			toBounds = CGRectIsNull(toBounds) ? cell.bounds : CGRectUnion(toBounds, cell.bounds);
+		if (CGRectIsNull(fromBounds))
+			fromBounds = CGRectIsNull(toBounds) ? CGRectZero : toBounds;
+		if (CGRectIsNull(toBounds))
+			toBounds = fromBounds;
+	}
+
+	while ([self.cellLayers count] > count) {
+		[[self.cellLayers lastObject] removeFromSuperlayer];
+		[self.cellLayers removeLastObject];
+	}
+
+	CGFloat screenHeight = self.bounds.size.height;
+	CGFloat screenWidth = self.bounds.size.width;
+	CGColorRef plainFill = self.gridBackgroundColor.CGColor;
+	CGColorRef matchedFill = (self.gridMatchedBackgroundColor ?: self.gridBackgroundColor).CGColor;
+	CGColorRef plainBorder = self.gridBorderColor.CGColor;
+	CGColorRef matchedBorder = (self.gridMatchedBorderColor ?: self.gridBorderColor).CGColor;
+	for (NSUInteger idx = 0; idx < count; idx++) {
+		NeruCellLayer *cell = idx < [self.cellLayers count] ? self.cellLayers[idx] : [self addCellLayer];
+		CGRect rect;
+		BOOL isMatched = NO;
+		int matchedPrefixLength = 0;
+		NSString *label = nil;
+		NSString *fadeLabel = nil;
+		CGFloat labelOpacity = 1.0;
+
+		if (inTransition) {
+			GridCellItem *fromCell = idx < [fromCells count] ? fromCells[idx] : nil;
+			GridCellItem *toCell = idx < [toCells count] ? toCells[idx] : nil;
+			CGRect startRect = fromCell ? fromCell.bounds : fromBounds;
+			CGRect endRect = toCell ? toCell.bounds : toBounds;
+			rect = CGRectMake(
+			    startRect.origin.x + (endRect.origin.x - startRect.origin.x) * progress,
+			    startRect.origin.y + (endRect.origin.y - startRect.origin.y) * progress,
+			    startRect.size.width + (endRect.size.width - startRect.size.width) * progress,
+			    startRect.size.height + (endRect.size.height - startRect.size.height) * progress);
+			NSString *fromLabel = fromCell.label ?: @"";
+			label = toCell.label ?: fromLabel;
+			if (![fromLabel isEqualToString:label]) {
+				fadeLabel = fromLabel;
+				labelOpacity = progress;
+			}
+			cell.placedGeneration = 0;
+		} else {
+			GridCellItem *item = toCells[idx];
+			if (self.hideUnmatched && !item.isMatched && !item.isSubgrid) {
+				if (!cell.hidden)
+					cell.hidden = YES;
+				continue;
+			}
+			rect = item.bounds;
+			isMatched = item.isMatched;
+			matchedPrefixLength = item.matchedPrefixLength;
+			label = item.label ?: @"";
+
+			BOOL unchanged = cell.placedGeneration == generation && CGRectEqualToRect(cell.placedRect, rect) &&
+			                 cell.placedMatched == isMatched && cell.placedMatchedPrefixLength == matchedPrefixLength &&
+			                 [cell.placedLabel isEqualToString:label];
+			if (cell.hidden)
+				cell.hidden = NO;
+			if (unchanged)
+				continue;
+			// A narrowing key only changes match state, so recolor in place. The
+			// matched border color falls back to the plain one.
+			BOOL matchOnly = cell.placedGeneration == generation && CGRectEqualToRect(cell.placedRect, rect) &&
+			                 [cell.placedLabel isEqualToString:label] && self.gridBorderColor;
+			cell.placedGeneration = generation;
+			cell.placedRect = rect;
+			cell.placedMatched = isMatched;
+			cell.placedMatchedPrefixLength = matchedPrefixLength;
+			cell.placedLabel = label;
+			if (matchOnly) {
+				[self recolorGridCell:cell
+				              isMatched:isMatched
+				    matchedPrefixLength:matchedPrefixLength
+				                 glyphs:glyphs
+				          matchedGlyphs:matchedGlyphs
+				                   fill:(isMatched ? matchedFill : plainFill)border
+				                       :(isMatched ? matchedBorder : plainBorder)];
+				continue;
+			}
+		}
+
+		NSRect cellRect = NSMakeRect(
+		    rect.origin.x, screenHeight - rect.origin.y - rect.size.height, rect.size.width, rect.size.height);
+
+		// The fill spans the cell and the border sits across its edge. Cells draw
+		// in order, so each fill hides the outer half of the previous border.
+		NSRect borderRect = [self gridBorderRectForCellRect:cellRect screenWidth:screenWidth];
+		cell.hidden = NO;
+		cell.frame = cellRect;
+		cell.backgroundColor = isMatched ? matchedFill : plainFill;
+		NeruPlaceStrokeLayer(
+		    cell.border, NSOffsetRect(borderRect, -cellRect.origin.x, -cellRect.origin.y), self.gridBorderWidth, 0.0,
+		    (isMatched && self.gridMatchedBorderColor ? self.gridMatchedBorderColor : self.gridBorderColor));
+
+		// No label, no preview, except mid-transition.
+		BOOL snap = !inTransition;
+		BOOL previewFits = drawSubKeys && ([label length] > 0 || inTransition);
+		[self placeSubKeyPreviewInCell:cell
+		                      cellRect:cellRect
+		                  parentOrigin:cellRect.origin
+		                        glyphs:(previewFits ? subKeyGlyphs : nil)scale:scale
+		                          snap:snap];
+
+		if (!layoutsPrepared && !hideLabel && [label length] > 0 && ![glyphs.layouts objectForKey:label]) {
+			layoutsPrepared = YES;
+			NSMutableArray<NSString *> *texts = [NSMutableArray arrayWithCapacity:count - idx];
+			for (NSUInteger next = idx; next < count; next++)
+				[texts addObject:toCells[next].label ?: @""];
+			[self prepareLayoutsOfTexts:texts inSet:glyphs];
+		}
+
+		cell.label = [self placeGridLabel:cell.label
+		                             text:(hideLabel ? nil : label)inCell:cell
+		                         cellRect:cellRect
+		                     parentOrigin:cellRect.origin
+		                           glyphs:glyphs
+		                    matchedGlyphs:matchedGlyphs
+		                        isMatched:isMatched
+		              matchedPrefixLength:matchedPrefixLength
+		                          opacity:labelOpacity
+		                            scale:scale
+		                             snap:snap];
+		cell.fadeLabel = [self placeGridLabel:cell.fadeLabel
+		                                 text:(hideLabel ? nil : fadeLabel)inCell:cell
+		                             cellRect:cellRect
+		                         parentOrigin:cellRect.origin
+		                               glyphs:glyphs
+		                        matchedGlyphs:nil
+		                            isMatched:NO
+		                  matchedPrefixLength:0
+		                              opacity:1.0 - progress
+		                                scale:scale
+		                                 snap:snap];
+	}
+}
+
+@end
+
+#pragma mark - Overlay Window Controller Interface
+
+@interface OverlayWindowController : NSObject
+@property(nonatomic, strong) NSPanel *window;           ///< Panel instance (non-activating overlay)
+@property(nonatomic, strong) OverlayView *overlayView;  ///< Overlay view instance
+@property(nonatomic, assign) NSInteger sharingType;     ///< Current window sharing type
+@property(nonatomic, assign) BOOL sharingTypeExplicit;  ///< Whether sharingType was explicitly configured
+@property(nonatomic, assign) BOOL shouldBeVisible;      ///< Whether the window should currently be visible on screen
+@property(nonatomic, assign) BOOL needsWindowServerReattach;
+@property(nonatomic, assign) BOOL windowServerReattachScheduled;
+@property(nonatomic, assign) CFTimeInterval lastOnscreenVerifyTime;
+@property(nonatomic, assign) int onscreenProbeFailureStreak;
+@property(nonatomic, assign) uint64_t freshOrderGeneration;
+- (void)applyOverlayCollectionBehavior;
+- (void)reattachToAllSpacesIfVisible;
+- (void)verifyOnscreenAfterFreshOrder;
+@end
+
+// Folds invalidation bursts into one reattach.
+static const int64_t kNeruWindowServerReattachDebounceNs = 300 * NSEC_PER_MSEC;
+
+// Rate limit for the synchronous onscreen probe, to keep it off hot paths and
+// cap a failing probe at one reattach per interval.
+static const CFTimeInterval kNeruOnscreenVerifyInterval = 1.0;
+
+// Repairs stop after this many failures, since the probe is likely wrong and
+// repairs would blink the overlay. Hide resets the count.
+static const int kNeruOnscreenProbeFailureLimit = 3;
+
+// Delay before probing a fresh order front. The WindowServer needs a few frames
+// to commit it.
+static const int64_t kNeruFreshOrderVerifyDelayNs = 80 * NSEC_PER_MSEC;
+
+static BOOL NeruWindowIsOnscreenPerWindowServer(NSInteger windowNumber);
+
+#pragma mark - Overlay Window Controller Implementation
+
+@implementation OverlayWindowController
+
+- (void)dealloc {
+	[[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:self];
+	[[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (instancetype)init {
+	self = [super init];
+	if (self) {
+		_shouldBeVisible = NO;
+		_needsWindowServerReattach = NO;
+		_windowServerReattachScheduled = NO;
+		[self createWindow];
+	}
+	return self;
+}
+
+- (void)applyOverlayCollectionBehavior {
+	[self.window setCollectionBehavior:NSWindowCollectionBehaviorCanJoinAllSpaces |
+	                                   NSWindowCollectionBehaviorStationary | NSWindowCollectionBehaviorIgnoresCycle |
+	                                   NSWindowCollectionBehaviorFullScreenAuxiliary];
+}
+
+- (BOOL)hasDrawableFrame {
+	NSRect frame = self.window.frame;
+	return frame.size.width > 1.0 || frame.size.height > 1.0;
+}
+
+// Expensive recovery for a real WindowServer detach (wake, display change),
+// never routine Space switches. `delayNs` folds bursts into one cycle.
+- (void)reattachToAllSpacesIfVisibleAfterDelay:(int64_t)delayNs {
+	if (!self.shouldBeVisible || ![self hasDrawableFrame] || self.windowServerReattachScheduled)
+		return;
+
+	self.windowServerReattachScheduled = YES;
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delayNs), dispatch_get_main_queue(), ^{
+		if (!self.shouldBeVisible || ![self hasDrawableFrame]) {
+			self.windowServerReattachScheduled = NO;
+			return;
+		}
+
+		[self replaceWindow];
+		dispatch_async(dispatch_get_main_queue(), ^{
+			self.windowServerReattachScheduled = NO;
+			if (!self.shouldBeVisible || ![self hasDrawableFrame])
+				return;
+
+			self.needsWindowServerReattach = NO;
+			[self applyOverlayCollectionBehavior];
+			[self.window setIsVisible:YES];
+			[self.window orderFrontRegardless];
+			[self.window display];
+			[self.overlayView setNeedsDisplay:YES];
+			// Skip probing for one interval, then confirm the new window took.
+			self.lastOnscreenVerifyTime = CACurrentMediaTime();
+			[self verifyOnscreenAfterFreshOrder];
+		});
+	});
+}
+
+- (void)reattachToAllSpacesIfVisible {
+	[self reattachToAllSpacesIfVisibleAfterDelay:0];
+}
+
+// A window stuck on a Space ignores reordering for up to 3s after leaving
+// fullscreen. A new window has no Space yet, so it shows on the
+// active one at once. The view and layers move over unchanged.
+- (void)replaceWindow {
+	NSPanel *old = self.window;
+	self.window = [self makePanelWithFrame:old.frame];
+	[self.window setLevel:old.level];
+	[self.window setSharingType:self.sharingType];
+	[old orderOut:nil];
+	[self.window setContentView:self.overlayView];
+	[old close];
+}
+
+// Repair only a window AppKit or the WindowServer reports dropped. A healthy
+// CanJoinAllSpaces window is already on the new Space.
+- (void)reassertOverlayOnActiveSpace {
+	if (!self.shouldBeVisible || ![self hasDrawableFrame] || self.windowServerReattachScheduled)
+		return;
+
+	if (self.window.isVisible && self.window.isOnActiveSpace) {
+		// AppKit says fine. Check the server, rate limited.
+		CFTimeInterval now = CACurrentMediaTime();
+		if (now - self.lastOnscreenVerifyTime < kNeruOnscreenVerifyInterval ||
+		    self.onscreenProbeFailureStreak >= kNeruOnscreenProbeFailureLimit)
+			return;
+
+		self.lastOnscreenVerifyTime = now;
+		if (NeruWindowIsOnscreenPerWindowServer(self.window.windowNumber)) {
+			self.onscreenProbeFailureStreak = 0;
+			return;
+		}
+		self.onscreenProbeFailureStreak++;
+	}
+
+	// The server ignores a reapply of unchanged state. Only a new window frees
+	// one stuck on a Space.
+	self.needsWindowServerReattach = YES;
+	[self reattachToAllSpacesIfVisible];
+}
+
+// A window hidden across a fullscreen transition comes back stuck on its old
+// Space, and neither the Space handler nor the order-time probe sees it. A
+// Hide before the tick cancels the check.
+- (void)verifyOnscreenAfterFreshOrder {
+	uint64_t generation = ++self.freshOrderGeneration;
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kNeruFreshOrderVerifyDelayNs), dispatch_get_main_queue(), ^{
+		if (generation != self.freshOrderGeneration || !self.shouldBeVisible || ![self hasDrawableFrame] ||
+		    self.windowServerReattachScheduled || !self.window.isVisible)
+			return;
+
+		// AppKit's cache can be wrong, so the server confirms. One enumeration
+		// per Show.
+		self.lastOnscreenVerifyTime = CACurrentMediaTime();
+		BOOL pinned = !self.window.isOnActiveSpace || !NeruWindowIsOnscreenPerWindowServer(self.window.windowNumber);
+		if (!pinned) {
+			self.onscreenProbeFailureStreak = 0;
+			return;
+		}
+		// The streak gates the repair and leaves the check alone, so a repair
+		// that took on the last attempt still clears it above.
+		if (self.onscreenProbeFailureStreak >= kNeruOnscreenProbeFailureLimit)
+			return;
+		self.onscreenProbeFailureStreak++;
+		self.needsWindowServerReattach = YES;
+		[self reattachToAllSpacesIfVisible];
+	});
+}
+
+- (void)handleActiveSpaceDidChange:(NSNotification *)notification {
+	(void)notification;
+	if ([NSThread isMainThread]) {
+		[self reassertOverlayOnActiveSpace];
+		return;
+	}
+
+	dispatch_async(dispatch_get_main_queue(), ^{
+		[self reassertOverlayOnActiveSpace];
+	});
+}
+
+- (void)handleWindowServerAttachmentInvalidated:(NSNotification *)notification {
+	(void)notification;
+	if ([NSThread isMainThread]) {
+		self.needsWindowServerReattach = YES;
+		[self reattachToAllSpacesIfVisibleAfterDelay:kNeruWindowServerReattachDebounceNs];
+		return;
+	}
+
+	dispatch_async(dispatch_get_main_queue(), ^{
+		self.needsWindowServerReattach = YES;
+		[self reattachToAllSpacesIfVisibleAfterDelay:kNeruWindowServerReattachDebounceNs];
+	});
+}
+
+- (void)handleWindowServerAttachmentWillInvalidate:(NSNotification *)notification {
+	(void)notification;
+	if ([NSThread isMainThread]) {
+		self.needsWindowServerReattach = YES;
+		return;
+	}
+
+	dispatch_async(dispatch_get_main_queue(), ^{
+		self.needsWindowServerReattach = YES;
+	});
+}
+
+/// Make a borderless, non-activating, click-through panel at overlay level.
+- (NSPanel *)makePanelWithFrame:(NSRect)frame {
+	// Non-activating, so it never steals focus.
+	NSPanel *panel =
+	    [[NSPanel alloc] initWithContentRect:frame
+	                               styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+	                                 backing:NSBackingStoreBuffered
+	                                   defer:NO];
+	[panel setHidesOnDeactivate:NO];
+	[panel setReleasedWhenClosed:NO];
+	[panel setTitle:@"neru-overlay"];
+
+	if ([panel respondsToSelector:@selector(setAnimationBehavior:)]) {
+		[panel setAnimationBehavior:NSWindowAnimationBehaviorNone];
+	}
+	[panel setAnimations:@{}];
+	[panel setAlphaValue:1.0];
+
+	[panel setLevel:NSScreenSaverWindowLevel];
+	[panel setOpaque:NO];
+	[panel setBackgroundColor:[NSColor clearColor]];
+	[panel setIgnoresMouseEvents:YES];
+	[panel setAcceptsMouseMovedEvents:NO];
+	[panel setHasShadow:NO];
+	return panel;
+}
+
+- (void)createWindow {
+	// Start at 1x1 to keep the backing store tiny. Full-screen overlays resize
+	// via NeruResizeOverlayToActiveScreen before Show, and indicators via
+	// NeruPositionOverlayRelative.
+	self.window = [self makePanelWithFrame:NSMakeRect(0, 0, 1, 1)];
+	[self applyOverlayCollectionBehavior];
+
+	[[[NSWorkspace sharedWorkspace] notificationCenter] addObserver:self
+	                                                       selector:@selector(handleActiveSpaceDidChange:)
+	                                                           name:NSWorkspaceActiveSpaceDidChangeNotification
+	                                                         object:nil];
+	[[[NSWorkspace sharedWorkspace] notificationCenter] addObserver:self
+	                                                       selector:@selector(handleWindowServerAttachmentInvalidated:)
+	                                                           name:NSWorkspaceDidWakeNotification
+	                                                         object:nil];
+	[[[NSWorkspace sharedWorkspace] notificationCenter]
+	    addObserver:self
+	       selector:@selector(handleWindowServerAttachmentWillInvalidate:)
+	           name:NSWorkspaceWillSleepNotification
+	         object:nil];
+	[[NSNotificationCenter defaultCenter] addObserver:self
+	                                         selector:@selector(handleWindowServerAttachmentInvalidated:)
+	                                             name:NSApplicationDidChangeScreenParametersNotification
+	                                           object:nil];
+
+	// Visible to capture (NSWindowSharingReadOnly) unless configured.
+	if (!self.sharingTypeExplicit) {
+		self.sharingType = NSWindowSharingReadOnly;
+	}
+	[self.window setSharingType:self.sharingType];
+
+	NSRect viewFrame = NSMakeRect(0, 0, 1, 1);
+	self.overlayView = [[OverlayView alloc] initWithFrame:viewFrame];
+	[self.window setContentView:self.overlayView];
+}
+
+@end
+
+#pragma mark - C Interface Implementation
+
+/// Ask the WindowServer, since AppKit's cache goes stale when a Space
+/// attachment drops. Uses CGWindowListCopyWindowInfo because
+/// CGWindowListCreateDescriptionFromArray omits NSWindowSharingNone windows.
+static BOOL NeruWindowIsOnscreenPerWindowServer(NSInteger windowNumber) {
+	if (windowNumber <= 0)
+		return NO;
+
+	CFArrayRef windows = CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID);
+	if (!windows)
+		return YES;  // a failed enumeration proves nothing
+
+	BOOL onscreen = NO;
+	CFIndex count = CFArrayGetCount(windows);
+	for (CFIndex i = 0; i < count; i++) {
+		NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(windows, i);
+		NSNumber *number = info[(__bridge NSString *)kCGWindowNumber];
+		if (number.integerValue == windowNumber) {
+			onscreen = [info[(__bridge NSString *)kCGWindowIsOnscreen] boolValue];
+			break;
+		}
+	}
+	CFRelease(windows);
+
+	return onscreen;
+}
+
+/// Order the window front once it's bigger than the hidden 1x1. Show before
+/// resize only sets shouldBeVisible, and the resize path calls this again.
+static void NeruOrderOverlayWindowIfDrawable(OverlayWindowController *controller, BOOL displayNow) {
+	if (!controller || !controller.shouldBeVisible)
+		return;
+
+	NSRect frame = controller.window.frame;
+	if (frame.size.width <= 1.0 && frame.size.height <= 1.0)
+		return;
+
+	if (controller.needsWindowServerReattach || controller.windowServerReattachScheduled) {
+		[controller reattachToAllSpacesIfVisible];
+		return;
+	}
+
+	BOOL freshlyOrdered = !controller.window.isVisible;
+
+	[controller applyOverlayCollectionBehavior];
+	[controller.window setIsVisible:YES];
+	[controller.window orderFrontRegardless];
+
+	// The server can pin the window to one Space while AppKit looks fine,
+	// making the calls above no-ops. Probe and reattach if so. A fresh order
+	// gets one interval to commit first.
+	CFTimeInterval now = CACurrentMediaTime();
+	if (freshlyOrdered) {
+		if (controller.overlayView.keyTimed)
+			NeruKeyTimingOverlayShown();
+		controller.lastOnscreenVerifyTime = now;
+		[controller verifyOnscreenAfterFreshOrder];
+	} else if (
+	    now - controller.lastOnscreenVerifyTime >= kNeruOnscreenVerifyInterval &&
+	    controller.onscreenProbeFailureStreak < kNeruOnscreenProbeFailureLimit) {
+		controller.lastOnscreenVerifyTime = now;
+		if (!NeruWindowIsOnscreenPerWindowServer(controller.window.windowNumber)) {
+			controller.onscreenProbeFailureStreak++;
+			controller.needsWindowServerReattach = YES;
+			[controller reattachToAllSpacesIfVisible];
+			return;
+		}
+		controller.onscreenProbeFailureStreak = 0;
+	}
+
+	if (displayNow) {
+		[controller.window display];
+	}
+
+	[controller.overlayView setNeedsDisplay:YES];
+}
+
+/// Create overlay window
+/// @return Overlay window handle
+OverlayWindow NeruCreateOverlayWindow(void) {
+	__block OverlayWindowController *controller = nil;
+	// Startup calls this on main before the run loop has a pool. Without one a
+	// repair that replaces this window never frees it.
+	if ([NSThread isMainThread]) {
+		@autoreleasepool {
+			controller = [[OverlayWindowController alloc] init];
+		}
+	} else {
+		dispatch_sync(dispatch_get_main_queue(), ^{
+			controller = [[OverlayWindowController alloc] init];
+		});
+	}
+
+	return (__bridge_retained void *)controller;  // caller owns it
+}
+
+/// Destroy overlay window
+/// @param window Overlay window handle
+void NeruDestroyOverlayWindow(OverlayWindow window) {
+	if (!window)
+		return;
+
+	void (^destroyBlock)(void) = ^{
+		@autoreleasepool {
+			OverlayWindowController *controller = CFBridgingRelease(window);
+			controller.shouldBeVisible = NO;
+			[controller.window close];
+		}
+	};
+
+	if ([NSThread isMainThread]) {
+		destroyBlock();
+	} else {
+		dispatch_sync(dispatch_get_main_queue(), destroyBlock);
+	}
+}
+
+void NeruSetOverlayKeyTimed(OverlayWindow window) {
+	if (!window)
+		return;
+
+	OverlayWindowController *controller = (__bridge OverlayWindowController *)window;
+	dispatch_async(dispatch_get_main_queue(), ^{
+		controller.overlayView.keyTimed = YES;
+	});
+}
+
+/// Show overlay window
+/// @param window Overlay window handle
+void NeruShowOverlayWindow(OverlayWindow window) {
+	if (!window)
+		return;
+
+	OverlayWindowController *controller = (__bridge OverlayWindowController *)window;
+
+	dispatch_async(dispatch_get_main_queue(), ^{
+		@autoreleasepool {
+			controller.shouldBeVisible = YES;
+
+			[controller.window setLevel:kCGMaximumWindowLevel];
+			[controller applyOverlayCollectionBehavior];
+
+			NeruOrderOverlayWindowIfDrawable(controller, YES);
+		}
+	});
+}
+
+/// Hide overlay window
+/// @param window Overlay window handle
+void NeruHideOverlayWindow(OverlayWindow window) {
+	if (!window)
+		return;
+
+	OverlayWindowController *controller = (__bridge OverlayWindowController *)window;
+
+	// Hiding keeps the WindowServer attachment, so don't set
+	// needsWindowServerReattach. Only sleep and display changes do.
+	if ([NSThread isMainThread]) {
+		controller.shouldBeVisible = NO;
+		controller.freshOrderGeneration++;
+		controller.onscreenProbeFailureStreak = 0;
+		[controller.window orderOut:nil];
+		// Shrink to 1x1 to free the backing store (~47MB for a full-screen
+		// Retina window). The next resize restores the frame before showing.
+		[controller.window setFrame:NSMakeRect(0, 0, 1, 1) display:NO];
+		[controller.overlayView setFrame:NSMakeRect(0, 0, 1, 1)];
+	} else {
+		dispatch_async(dispatch_get_main_queue(), ^{
+			@autoreleasepool {
+				controller.shouldBeVisible = NO;
+				controller.freshOrderGeneration++;
+				controller.onscreenProbeFailureStreak = 0;
+				[controller.window orderOut:nil];
+				[controller.window setFrame:NSMakeRect(0, 0, 1, 1) display:NO];
+				[controller.overlayView setFrame:NSMakeRect(0, 0, 1, 1)];
+			}
+		});
+	}
+}
+
+/// Clear overlay
+/// @param window Overlay window handle
+void NeruClearOverlay(OverlayWindow window) {
+	if (!window)
+		return;
+
+	OverlayWindowController *controller = (__bridge OverlayWindowController *)window;
+
+	if ([NSThread isMainThread]) {
+		[controller.overlayView clearContent];
+	} else {
+		dispatch_async(dispatch_get_main_queue(), ^{
+			@autoreleasepool {
+				[controller.overlayView clearContent];
+			}
+		});
+	}
+}
+
+/// Resize overlay to main screen
+/// @param window Overlay window handle
+void NeruResizeOverlayToMainScreen(OverlayWindow window) {
+	if (!window)
+		return;
+
+	OverlayWindowController *controller = (__bridge OverlayWindowController *)window;
+	dispatch_async(dispatch_get_main_queue(), ^{
+		@autoreleasepool {
+			NSScreen *mainScreen = [NSScreen mainScreen];
+			if (!mainScreen)
+				return;
+
+			NSRect screenFrame = [mainScreen frame];
+			[controller.window setFrame:screenFrame display:YES];
+
+			NSRect viewFrame = NSMakeRect(0, 0, screenFrame.size.width, screenFrame.size.height);
+			[controller.overlayView setFrame:viewFrame];
+			[controller.overlayView setNeedsDisplay:YES];
+
+			[controller.window setLevel:kCGMaximumWindowLevel];
+			NeruOrderOverlayWindowIfDrawable(controller, NO);
+		}
+	});
+}
+
+/// Resize overlay to active screen
+/// @param window Overlay window handle
+void NeruResizeOverlayToActiveScreen(OverlayWindow window) {
+	if (!window)
+		return;
+
+	OverlayWindowController *controller = (__bridge OverlayWindowController *)window;
+	dispatch_async(dispatch_get_main_queue(), ^{
+		@autoreleasepool {
+			NSScreen *activeScreen = NeruScreenContainingQuartzPoint(NeruGetCurrentCursorPosition());
+			if (!activeScreen)
+				return;
+
+			NSRect screenFrame = [activeScreen frame];
+			[controller.window setFrame:screenFrame display:YES];
+
+			NSRect viewFrame = NSMakeRect(0, 0, screenFrame.size.width, screenFrame.size.height);
+			[controller.overlayView setFrame:viewFrame];
+			[controller.overlayView setNeedsDisplay:YES];
+
+			[controller.window setLevel:kCGMaximumWindowLevel];
+			NeruOrderOverlayWindowIfDrawable(controller, NO);
+		}
+	});
+}
+
+/// Resize overlay to active screen with callback
+/// @param window Overlay window handle
+/// @param callback Completion callback
+/// @param context Callback context
+void NeruResizeOverlayToActiveScreenWithCallback(
+    OverlayWindow window, ResizeCompletionCallback callback, void *context) {
+	if (!window) {
+		if (callback)
+			callback(context);
+		return;
+	}
+
+	OverlayWindowController *controller = (__bridge OverlayWindowController *)window;
+	dispatch_async(dispatch_get_main_queue(), ^{
+		@autoreleasepool {
+			NSScreen *activeScreen = NeruScreenContainingQuartzPoint(NeruGetCurrentCursorPosition());
+			if (!activeScreen) {
+				if (callback)
+					callback(context);
+				return;
+			}
+
+			NSRect screenFrame = [activeScreen frame];
+			[controller.window setFrame:screenFrame display:YES];
+
+			NSRect viewFrame = NSMakeRect(0, 0, screenFrame.size.width, screenFrame.size.height);
+			[controller.overlayView setFrame:viewFrame];
+			[controller.overlayView setNeedsDisplay:YES];
+
+			[controller.window setLevel:kCGMaximumWindowLevel];
+			NeruOrderOverlayWindowIfDrawable(controller, NO);
+
+			if (callback)
+				callback(context);
+		}
+	});
+}
+
+#pragma mark - Helper Functions
+
+/// strdup that passes NULL through.
+static inline char *safe_strdup(const char *str) { return str ? strdup(str) : NULL; }
+
+/// Free a copied style's strings.
+static inline void free_hint_style_strings(const HintStyle *style) {
+	if (style->fontFamily)
+		free((void *)style->fontFamily);
+	if (style->backgroundColor)
+		free((void *)style->backgroundColor);
+	if (style->textColor)
+		free((void *)style->textColor);
+	if (style->matchedTextColor)
+		free((void *)style->matchedTextColor);
+	if (style->borderColor)
+		free((void *)style->borderColor);
+	if (style->boundaryBackgroundColor)
+		free((void *)style->boundaryBackgroundColor);
+	if (style->boundaryBorderColor)
+		free((void *)style->boundaryBorderColor);
+}
+
+/// Copy style and its strings so the copy outlives the caller's. Free with
+/// free_hint_style_strings.
+static inline HintStyle copy_hint_style(HintStyle style) {
+	HintStyle copy = style;
+	copy.fontFamily = safe_strdup(style.fontFamily);
+	copy.backgroundColor = safe_strdup(style.backgroundColor);
+	copy.textColor = safe_strdup(style.textColor);
+	copy.matchedTextColor = safe_strdup(style.matchedTextColor);
+	copy.borderColor = safe_strdup(style.borderColor);
+	copy.boundaryBackgroundColor = safe_strdup(style.boundaryBackgroundColor);
+	copy.boundaryBorderColor = safe_strdup(style.boundaryBorderColor);
+	return copy;
+}
+
+static inline void free_search_input_style_strings(const SearchInputStyle *style) {
+	if (style->fontFamily)
+		free((void *)style->fontFamily);
+	if (style->backgroundColor)
+		free((void *)style->backgroundColor);
+	if (style->textColor)
+		free((void *)style->textColor);
+	if (style->borderColor)
+		free((void *)style->borderColor);
+}
+
+/// Convert C grid cells to GridCellItems. Any thread.
+static NSMutableArray<GridCellItem *> *buildGridCellItems(GridCell *cells, int count) {
+	NSMutableArray<GridCellItem *> *cellItems = [NSMutableArray arrayWithCapacity:count];
+	for (int i = 0; i < count; i++) {
+		GridCell cell = cells[i];
+		GridCellItem *cellItem = [[GridCellItem alloc] init];
+		cellItem.label = cell.label ? @(cell.label) : @"";
+		cellItem.bounds = cell.bounds;
+		cellItem.isMatched = cell.isMatched ? YES : NO;
+		cellItem.isSubgrid = cell.isSubgrid ? YES : NO;
+		cellItem.matchedPrefixLength = cell.matchedPrefixLength;
+		[cellItems addObject:cellItem];
+	}
+	return cellItems;
+}
+
+/// Convert C hints to HintItems. Any thread.
+static NSMutableArray<HintItem *> *buildHintItems(HintData *hints, int count, BOOL showArrow, int placement) {
+	NSMutableArray<HintItem *> *hintItems = [NSMutableArray arrayWithCapacity:count];
+	for (int i = 0; i < count; i++) {
+		HintData hint = hints[i];
+		HintItem *hintItem = [[HintItem alloc] init];
+		hintItem.label = hint.label ? @(hint.label) : @"";
+		hintItem.position = hint.position;
+		hintItem.size = hint.size;
+		hintItem.matchedPrefixLength = hint.matchedPrefixLength;
+		hintItem.showArrow = showArrow;
+		hintItem.placement = placement;
+		[hintItems addObject:hintItem];
+	}
+	return hintItems;
+}
+
+/// Draw hints
+/// @param window Overlay window handle
+/// @param hints Array of hint data
+/// @param count Number of hints
+/// @param style Hint style
+void NeruDrawHints(OverlayWindow window, HintData *hints, int count, HintStyle style) {
+	if (!window || !hints)
+		return;
+
+	@autoreleasepool {
+		OverlayWindowController *controller = (__bridge OverlayWindowController *)window;
+
+		// Building items is thread safe.
+		NSMutableArray<HintItem *> *hintItems =
+		    buildHintItems(hints, count, style.showArrow ? YES : NO, style.placement);
+
+		if ([NSThread isMainThread]) {
+			[controller.overlayView.hints removeAllObjects];
+			[controller.overlayView applyStyle:style];
+			[controller.overlayView.hints addObjectsFromArray:hintItems];
+			[controller.overlayView setNeedsDisplay:YES];
+			NeruOrderOverlayWindowIfDrawable(controller, style.forceFlush ? YES : NO);
+		} else {
+			// Copy the strings before hopping threads.
+			HintStyle styleCopy = copy_hint_style(style);
+
+			dispatch_async(dispatch_get_main_queue(), ^{
+				@autoreleasepool {
+					[controller.overlayView.hints removeAllObjects];
+					[controller.overlayView applyStyle:styleCopy];
+					[controller.overlayView.hints addObjectsFromArray:hintItems];
+					[controller.overlayView setNeedsDisplay:YES];
+					NeruOrderOverlayWindowIfDrawable(controller, styleCopy.forceFlush ? YES : NO);
+
+					free_hint_style_strings(&styleCopy);
+				}
+			});
+		}
+	}
+}
+
+static SearchInputItem *buildSearchInputItem(SearchInputData input) {
+	SearchInputItem *item = [[SearchInputItem alloc] init];
+	item.query = input.query ? @(input.query) : @"";
+	item.resultCount = input.resultCount;
+	item.position = input.position;
+	item.width = input.width;
+	return item;
+}
+
+static void applySearchInputStyle(OverlayView *view, SearchInputStyle style) {
+	NSColor *defaultBackground = [[NSColor colorWithWhite:1.0 alpha:1.0] colorWithAlphaComponent:0.95];
+	NSColor *defaultText = [NSColor blackColor];
+	NSColor *defaultBorder = [NSColor blackColor];
+
+	NSString *fontFamily = style.fontFamily ? @(style.fontFamily) : @"";
+	CGFloat fontSize = style.fontSize > 0 ? style.fontSize : kDefaultHintFontSize;
+	NSFont *font = nil;
+	if ([fontFamily length] > 0) {
+		font = [view resolveFont:fontFamily size:fontSize bold:NO];
+	}
+	if (!font) {
+		font = [NSFont systemFontOfSize:fontSize];
+	}
+
+	view.searchInputFont = font;
+	view.searchInputBackgroundColor =
+	    [view colorFromHex:(style.backgroundColor ? @(style.backgroundColor) : nil) defaultColor:defaultBackground];
+	view.searchInputTextColor =
+	    [view colorFromHex:(style.textColor ? @(style.textColor) : nil) defaultColor:defaultText];
+	view.searchInputBorderColor =
+	    [view colorFromHex:(style.borderColor ? @(style.borderColor) : nil) defaultColor:defaultBorder];
+	view.searchInputBorderRadius = style.borderRadius;
+	view.searchInputBorderWidth = style.borderWidth;
+	view.searchInputPaddingX = style.paddingX;
+	view.searchInputPaddingY = style.paddingY;
+}
+
+void NeruDrawHintSearchInput(OverlayWindow window, SearchInputData input, SearchInputStyle style) {
+	@autoreleasepool {
+		if (!window)
+			return;
+
+		OverlayWindowController *controller = (__bridge OverlayWindowController *)window;
+		SearchInputItem *item = buildSearchInputItem(input);
+		SearchInputStyle styleCopy = {
+		    .fontSize = style.fontSize,
+		    .borderRadius = style.borderRadius,
+		    .borderWidth = style.borderWidth,
+		    .paddingX = style.paddingX,
+		    .paddingY = style.paddingY,
+		    .fontFamily = safe_strdup(style.fontFamily),
+		    .backgroundColor = safe_strdup(style.backgroundColor),
+		    .textColor = safe_strdup(style.textColor),
+		    .borderColor = safe_strdup(style.borderColor)};
+
+		dispatch_async(dispatch_get_main_queue(), ^{
+			@autoreleasepool {
+				controller.overlayView.searchInput = item;
+				applySearchInputStyle(controller.overlayView, styleCopy);
+				[controller.overlayView setNeedsDisplay:YES];
+				free_search_input_style_strings(&styleCopy);
+			}
+		});
+	}
+}
+
+void NeruHideHintSearchInput(OverlayWindow window) {
+	if (!window)
+		return;
+
+	OverlayWindowController *controller = (__bridge OverlayWindowController *)window;
+	dispatch_async(dispatch_get_main_queue(), ^{
+		@autoreleasepool {
+			controller.overlayView.searchInput = nil;
+			[controller.overlayView setNeedsDisplay:YES];
+		}
+	});
+}
+
+/// Update the typed match prefix. Only hints whose match changed redraw.
+/// @param window Overlay window handle
+/// @param prefix Match prefix
+void NeruUpdateHintMatchPrefix(OverlayWindow window, const char *prefix) {
+	@autoreleasepool {
+		if (!window)
+			return;
+
+		OverlayWindowController *controller = (__bridge OverlayWindowController *)window;
+		NSString *prefixStr = prefix ? @(prefix) : @"";
+
+		dispatch_async(dispatch_get_main_queue(), ^{
+			@autoreleasepool {
+				BOOL anyChanged = NO;
+				NSUInteger prefixLen = [prefixStr length];
+
+				for (HintItem *hintItem in controller.overlayView.hints) {
+					NSString *label = hintItem.label ?: @"";
+					int newMatchedPrefixLength = 0;
+					if (prefixLen > 0 && [label hasPrefix:prefixStr]) {
+						newMatchedPrefixLength = (int)prefixLen;
+					}
+
+					if (hintItem.matchedPrefixLength != newMatchedPrefixLength) {
+						hintItem.matchedPrefixLength = newMatchedPrefixLength;
+						anyChanged = YES;
+					}
+				}
+
+				if (anyChanged) {
+					[controller.overlayView setNeedsDisplay:YES];
+				}
+			}
+		});
+	}
+}
+
+/// Add, update and remove specific hints without clearing the overlay.
+/// @param window Overlay window handle
+/// @param hintsToAdd Array of hint data to add or update
+/// @param addCount Number of hints to add/update
+/// @param positionsToRemove Array of hint positions to remove (by matching position)
+/// @param removeCount Number of hints to remove
+/// @param style Hint style (used for new/updated hints)
+void NeruDrawIncrementHints(
+    OverlayWindow window, HintData *hintsToAdd, int addCount, CGPoint *positionsToRemove, int removeCount,
+    HintStyle style) {
+	@autoreleasepool {
+		if (!window)
+			return;
+
+		OverlayWindowController *controller = (__bridge OverlayWindowController *)window;
+
+		// Building items is thread safe.
+		NSMutableArray<HintItem *> *hintItemsToAdd = nil;
+		if (hintsToAdd && addCount > 0) {
+			hintItemsToAdd = buildHintItems(hintsToAdd, addCount, style.showArrow ? YES : NO, style.placement);
+		}
+
+		NSMutableArray *positionsToRemoveArray = nil;
+		if (positionsToRemove && removeCount > 0) {
+			positionsToRemoveArray = [NSMutableArray arrayWithCapacity:removeCount];
+			for (int i = 0; i < removeCount; i++) {
+				NSValue *positionValue = [NSValue valueWithPoint:NSPointFromCGPoint(positionsToRemove[i])];
+				[positionsToRemoveArray addObject:positionValue];
+			}
+		}
+
+		// Copy the style before the async block.
+		CGFloat fontSize = style.fontSize > 0 ? style.fontSize : kDefaultHintFontSize;
+		NSString *fontFamily = nil;
+		if (style.fontFamily) {
+			fontFamily = @(style.fontFamily);
+			if (fontFamily.length == 0)
+				fontFamily = nil;
+		}
+		NSString *bgHex = style.backgroundColor ? @(style.backgroundColor) : nil;
+		NSString *textHex = style.textColor ? @(style.textColor) : nil;
+		NSString *matchedTextHex = style.matchedTextColor ? @(style.matchedTextColor) : nil;
+		NSString *borderHex = style.borderColor ? @(style.borderColor) : nil;
+		NSString *boundaryBgHex = style.boundaryBackgroundColor ? @(style.boundaryBackgroundColor) : nil;
+		NSString *boundaryBorderHex = style.boundaryBorderColor ? @(style.boundaryBorderColor) : nil;
+		int borderRadius = style.borderRadius;
+		int borderWidth = style.borderWidth;
+		int paddingX = style.paddingX;
+		int paddingY = style.paddingY;
+		int boundaryHighlightEnabled = style.boundaryHighlightEnabled;
+		int boundaryBorderWidth = style.boundaryBorderWidth;
+		int boundaryBorderRadius = style.boundaryBorderRadius;
+
+		dispatch_async(dispatch_get_main_queue(), ^{
+			@autoreleasepool {
+				// Rebuild the font only when family or size changed.
+				BOOL hintFamilyChanged =
+				    (fontFamily != controller.overlayView.cachedHintFontFamily &&
+					 ![fontFamily isEqualToString:controller.overlayView.cachedHintFontFamily]);
+				if (hintFamilyChanged || fontSize != controller.overlayView.cachedHintFontSize) {
+					NSFont *font = nil;
+					if (fontFamily && [fontFamily length] > 0) {
+						font = [controller.overlayView resolveFont:fontFamily size:fontSize bold:YES];
+					}
+					if (!font)
+						font = [NSFont boldSystemFontOfSize:fontSize];
+					controller.overlayView.hintFont = font;
+					controller.overlayView.cachedHintFontFamily = fontFamily;
+					controller.overlayView.cachedHintFontSize = fontSize;
+				}
+
+				if (bgHex) {
+					NSColor *defaultBg = [[NSColor colorWithRed:1.0 green:0.84 blue:0.0
+					                                      alpha:1.0] colorWithAlphaComponent:0.95];
+					controller.overlayView.hintBackgroundColor = [controller.overlayView colorFromHex:bgHex
+					                                                                     defaultColor:defaultBg];
+				}
+				if (textHex) {
+					controller.overlayView.hintTextColor = [controller.overlayView colorFromHex:textHex
+					                                                               defaultColor:[NSColor blackColor]];
+				}
+				if (matchedTextHex) {
+					controller.overlayView.hintMatchedTextColor =
+					    [controller.overlayView colorFromHex:matchedTextHex defaultColor:[NSColor systemBlueColor]];
+				}
+				if (borderHex) {
+					controller.overlayView.hintBorderColor = [controller.overlayView colorFromHex:borderHex
+					                                                                 defaultColor:[NSColor blackColor]];
+				}
+				if (boundaryBgHex) {
+					NSColor *defaultBoundaryBg = [[NSColor systemBlueColor] colorWithAlphaComponent:0.08];
+					controller.overlayView.hintBoundaryBackgroundColor =
+					    [controller.overlayView colorFromHex:boundaryBgHex defaultColor:defaultBoundaryBg];
+				}
+				if (boundaryBorderHex) {
+					NSColor *defaultBoundaryBorder = [[NSColor systemBlueColor] colorWithAlphaComponent:0.45];
+					controller.overlayView.hintBoundaryBorderColor =
+					    [controller.overlayView colorFromHex:boundaryBorderHex defaultColor:defaultBoundaryBorder];
+				}
+
+				controller.overlayView.hintBorderRadius = borderRadius;
+				controller.overlayView.hintBorderWidth = borderWidth >= 0 ? borderWidth : 1.0;
+				controller.overlayView.hintPaddingX = paddingX;
+				controller.overlayView.hintPaddingY = paddingY;
+				controller.overlayView.hintBoundaryHighlightEnabled = boundaryHighlightEnabled ? YES : NO;
+				controller.overlayView.hintBoundaryBorderWidth = boundaryBorderWidth >= 0 ? boundaryBorderWidth : 1.0;
+				controller.overlayView.hintBoundaryBorderRadius =
+				    boundaryBorderRadius >= 0 ? boundaryBorderRadius : 4.0;
+
+				if (positionsToRemoveArray && [positionsToRemoveArray count] > 0) {
+					// Set of position keys for O(1) lookup.
+					NSMutableSet *positionsToRemoveSet = [NSMutableSet setWithCapacity:[positionsToRemoveArray count]];
+					for (NSValue *removePositionValue in positionsToRemoveArray) {
+						NSPoint removePosition = [removePositionValue pointValue];
+						NSString *key = [NSString stringWithFormat:@"%.6f,%.6f", removePosition.x, removePosition.y];
+						[positionsToRemoveSet addObject:key];
+					}
+
+					NSMutableArray<HintItem *> *hintsToKeep =
+					    [NSMutableArray arrayWithCapacity:[controller.overlayView.hints count]];
+					for (HintItem *hintItem in controller.overlayView.hints) {
+						NSPoint hintPosition = hintItem.position;
+						NSString *hintKey = [NSString stringWithFormat:@"%.6f,%.6f", hintPosition.x, hintPosition.y];
+						if (![positionsToRemoveSet containsObject:hintKey]) {
+							[hintsToKeep addObject:hintItem];
+						}
+					}
+					controller.overlayView.hints = hintsToKeep;
+				}
+
+				if (hintItemsToAdd && [hintItemsToAdd count] > 0) {
+					// Existing hints by position.
+					NSMutableDictionary *hintsByPosition =
+					    [NSMutableDictionary dictionaryWithCapacity:[controller.overlayView.hints count]];
+					for (HintItem *hintItem in controller.overlayView.hints) {
+						NSPoint pos = hintItem.position;
+						NSString *key = [NSString stringWithFormat:@"%.6f,%.6f", pos.x, pos.y];
+						hintsByPosition[key] = hintItem;
+					}
+
+					for (HintItem *newHintItem in hintItemsToAdd) {
+						NSPoint newPosition = newHintItem.position;
+						NSString *key = [NSString stringWithFormat:@"%.6f,%.6f", newPosition.x, newPosition.y];
+						HintItem *existingHint = hintsByPosition[key];
+						if (existingHint) {
+							NSUInteger index = [controller.overlayView.hints indexOfObjectIdenticalTo:existingHint];
+							if (index != NSNotFound) {
+								controller.overlayView.hints[index] = newHintItem;
+							}
+						} else {
+							[controller.overlayView.hints addObject:newHintItem];
+						}
+					}
+				}
+
+				[controller.overlayView setNeedsDisplay:YES];
+			}
+		});
+	}
+}
+
+/// Draw grid cells
+/// @param window Overlay window handle
+/// @param cells Array of grid cells
+/// @param count Number of cells
+/// @param style Grid cell style
+void NeruDrawGridCells(OverlayWindow window, GridCell *cells, int count, GridCellStyle style) {
+	@autoreleasepool {
+		if (!window || !cells)
+			return;
+
+		OverlayWindowController *controller = (__bridge OverlayWindowController *)window;
+
+		// Building items is thread safe.
+		NSMutableArray<GridCellItem *> *cellItems = buildGridCellItems(cells, count);
+
+		// Copy the style before the async block.
+		CGFloat fontSize = style.fontSize > 0 ? style.fontSize : kDefaultGridFontSize;
+		NSString *fontFamily = nil;
+		if (style.fontFamily) {
+			fontFamily = @(style.fontFamily);
+			if (fontFamily.length == 0)
+				fontFamily = nil;
+		}
+		NSString *bgHex = style.backgroundColor ? @(style.backgroundColor) : nil;
+		NSString *labelBgHex = style.labelBackgroundColor ? @(style.labelBackgroundColor) : nil;
+		NSString *textHex = style.textColor ? @(style.textColor) : nil;
+		NSString *matchedTextHex = style.matchedTextColor ? @(style.matchedTextColor) : nil;
+		NSString *matchedBgHex = style.matchedBackgroundColor ? @(style.matchedBackgroundColor) : nil;
+		NSString *matchedBorderHex = style.matchedBorderColor ? @(style.matchedBorderColor) : nil;
+		NSString *borderHex = style.borderColor ? @(style.borderColor) : nil;
+		int borderWidth = style.borderWidth;
+		BOOL drawLabelBackground = style.drawLabelBackground ? YES : NO;
+		CGFloat labelBackgroundPaddingX = style.labelBackgroundPaddingX;
+		CGFloat labelBackgroundPaddingY = style.labelBackgroundPaddingY;
+		CGFloat labelBackgroundBorderRadius = style.labelBackgroundBorderRadius;
+		CGFloat labelBackgroundBorderWidth = style.labelBackgroundBorderWidth;
+		BOOL hideLabel = style.hideLabel != 0;
+		BOOL drawSubKeyPreview = style.drawSubKeyPreview ? YES : NO;
+		int subKeyGridCols = style.subKeyGridCols;
+		int subKeyGridRows = style.subKeyGridRows;
+		CGFloat subKeyFontSize = style.subKeyFontSize > 0 ? style.subKeyFontSize : 6.0;
+		NSString *subKeyFontFamily = nil;
+		if (style.subKeyFontFamily) {
+			subKeyFontFamily = @(style.subKeyFontFamily);
+			if (subKeyFontFamily.length == 0)
+				subKeyFontFamily = nil;
+		}
+		NSString *subKeyTextHex = style.subKeyTextColor ? @(style.subKeyTextColor) : nil;
+
+		// Split the next-depth keys by composed character, safe for non-ASCII.
+		NSString *subKeyKeysStr = style.subKeyKeys ? @(style.subKeyKeys) : nil;
+		NSMutableArray<NSString *> *subKeyLabels = nil;
+		if (subKeyKeysStr && subKeyKeysStr.length > 0) {
+			subKeyLabels = [NSMutableArray arrayWithCapacity:subKeyKeysStr.length];
+			[subKeyKeysStr
+			    enumerateSubstringsInRange:NSMakeRange(0, subKeyKeysStr.length)
+			                       options:NSStringEnumerationByComposedCharacterSequences
+			                    usingBlock:^(
+			                        NSString *substring, NSRange substringRange, NSRange enclosingRange, BOOL *stop) {
+				                    [subKeyLabels addObject:substring];
+			                    }];
+		}
+
+		dispatch_async(dispatch_get_main_queue(), ^{
+			@autoreleasepool {
+				// Rebuild the font only when family or size changed.
+				BOOL gridFamilyChanged =
+				    (fontFamily != controller.overlayView.cachedGridFontFamily &&
+					 ![fontFamily isEqualToString:controller.overlayView.cachedGridFontFamily]);
+				if (gridFamilyChanged || fontSize != controller.overlayView.cachedGridFontSize) {
+					NSFont *font = nil;
+					if (fontFamily && [fontFamily length] > 0) {
+						font = [controller.overlayView resolveFont:fontFamily size:fontSize bold:NO];
+					}
+					if (!font)
+						font = [NSFont systemFontOfSize:fontSize];
+					controller.overlayView.gridFont = font;
+					controller.overlayView.cachedGridFontFamily = fontFamily;
+					controller.overlayView.cachedGridFontSize = fontSize;
+				}
+
+				controller.overlayView.gridBackgroundColor = [controller.overlayView colorFromHex:bgHex
+				                                                                     defaultColor:[NSColor whiteColor]];
+				controller.overlayView.gridLabelBackgroundColor =
+				    [controller.overlayView colorFromHex:labelBgHex
+				                            defaultColor:[[NSColor colorWithRed:1.0 green:0.84 blue:0.0
+				                                                          alpha:1.0] colorWithAlphaComponent:0.8]];
+				controller.overlayView.gridTextColor = [controller.overlayView colorFromHex:textHex
+				                                                               defaultColor:[NSColor blackColor]];
+				controller.overlayView.gridMatchedTextColor = [controller.overlayView colorFromHex:matchedTextHex
+				                                                                      defaultColor:[NSColor blueColor]];
+				controller.overlayView.gridMatchedBackgroundColor =
+				    [controller.overlayView colorFromHex:matchedBgHex defaultColor:[NSColor blueColor]];
+				controller.overlayView.gridMatchedBorderColor =
+				    [controller.overlayView colorFromHex:matchedBorderHex defaultColor:[NSColor blueColor]];
+				controller.overlayView.gridBorderColor = [controller.overlayView colorFromHex:borderHex
+				                                                                 defaultColor:[NSColor grayColor]];
+
+				controller.overlayView.gridBorderWidth = borderWidth > 0 ? borderWidth : 1.0;
+				controller.overlayView.gridDrawLabelBackground = drawLabelBackground;
+				controller.overlayView.gridLabelBackgroundPaddingX = labelBackgroundPaddingX;
+				controller.overlayView.gridLabelBackgroundPaddingY = labelBackgroundPaddingY;
+				controller.overlayView.gridLabelBackgroundBorderRadius = labelBackgroundBorderRadius;
+				controller.overlayView.gridLabelBackgroundBorderWidth = labelBackgroundBorderWidth;
+				controller.overlayView.gridHideLabel = hideLabel;
+
+				controller.overlayView.gridDrawSubKeyPreview = drawSubKeyPreview;
+				controller.overlayView.gridSubKeyCols = subKeyGridCols;
+				controller.overlayView.gridSubKeyRows = subKeyGridRows;
+				controller.overlayView.gridSubKeyLabels = subKeyLabels;
+				if (drawSubKeyPreview) {
+					if (subKeyFontSize != controller.overlayView.cachedGridSubKeyFontSize ||
+					    (subKeyFontFamily != controller.overlayView.cachedGridSubKeyFontFamily &&
+					     ![subKeyFontFamily isEqualToString:controller.overlayView.cachedGridSubKeyFontFamily])) {
+						NSFont *subFont = nil;
+						if (subKeyFontFamily && [subKeyFontFamily length] > 0) {
+							subFont = [controller.overlayView resolveFont:subKeyFontFamily size:subKeyFontSize bold:NO];
+						}
+						if (!subFont) {
+							subFont = [NSFont systemFontOfSize:subKeyFontSize];
+						}
+						controller.overlayView.gridSubKeyFont = subFont;
+						controller.overlayView.cachedGridSubKeyFontSize = subKeyFontSize;
+						controller.overlayView.cachedGridSubKeyFontFamily = subKeyFontFamily;
+					}
+					controller.overlayView.gridSubKeyTextColor =
+					    [controller.overlayView colorFromHex:subKeyTextHex defaultColor:[NSColor grayColor]];
+				}
+
+				controller.overlayView.cachedGridTextColor = controller.overlayView.gridTextColor;
+				controller.overlayView.cachedGridMatchedTextColor = controller.overlayView.gridMatchedTextColor;
+
+				[controller.overlayView cancelGridTransition];
+				[controller.overlayView cancelCursorIndicatorTransition];
+				[controller.overlayView.gridCells removeAllObjects];
+				[controller.overlayView.gridCells addObjectsFromArray:cellItems];
+				[controller.overlayView setNeedsDisplay:YES];
+			}
+		});
+	}
+}
+
+/// Animate recursive grid cells from the current depth to the next.
+/// @param window Overlay window handle
+/// @param cells Target grid cells
+/// @param count Number of target cells
+/// @param style Grid cell style
+/// @param duration Animation duration in seconds
+void NeruAnimateRecursiveGridTransition(
+    OverlayWindow window, GridCell *cells, int count, GridCellStyle style, double duration) {
+	@autoreleasepool {
+		if (!window || !cells) {
+			return;
+		}
+
+		OverlayWindowController *controller = (__bridge OverlayWindowController *)window;
+		NSMutableArray<GridCellItem *> *cellItems = buildGridCellItems(cells, count);
+
+		CGFloat fontSize = style.fontSize > 0 ? style.fontSize : kDefaultGridFontSize;
+		NSString *fontFamily = nil;
+		if (style.fontFamily) {
+			fontFamily = @(style.fontFamily);
+			if (fontFamily.length == 0) {
+				fontFamily = nil;
+			}
+		}
+		NSString *bgHex = style.backgroundColor ? @(style.backgroundColor) : nil;
+		NSString *labelBgHex = style.labelBackgroundColor ? @(style.labelBackgroundColor) : nil;
+		NSString *textHex = style.textColor ? @(style.textColor) : nil;
+		NSString *matchedTextHex = style.matchedTextColor ? @(style.matchedTextColor) : nil;
+		NSString *matchedBgHex = style.matchedBackgroundColor ? @(style.matchedBackgroundColor) : nil;
+		NSString *matchedBorderHex = style.matchedBorderColor ? @(style.matchedBorderColor) : nil;
+		NSString *borderHex = style.borderColor ? @(style.borderColor) : nil;
+		int borderWidth = style.borderWidth;
+		BOOL drawLabelBackground = style.drawLabelBackground ? YES : NO;
+		CGFloat labelBackgroundPaddingX = style.labelBackgroundPaddingX;
+		CGFloat labelBackgroundPaddingY = style.labelBackgroundPaddingY;
+		CGFloat labelBackgroundBorderRadius = style.labelBackgroundBorderRadius;
+		CGFloat labelBackgroundBorderWidth = style.labelBackgroundBorderWidth;
+		BOOL hideLabel = style.hideLabel != 0;
+		CGFloat transitionFontSize = style.transitionFontSize > 0 ? style.transitionFontSize : fontSize;
+		BOOL transitionHideLabel = style.transitionHideLabel != 0;
+		BOOL transitionHideSubKeyPreview = style.transitionHideSubKeyPreview != 0;
+		BOOL drawSubKeyPreview = style.drawSubKeyPreview ? YES : NO;
+		int subKeyGridCols = style.subKeyGridCols;
+		int subKeyGridRows = style.subKeyGridRows;
+		CGFloat subKeyFontSize = style.subKeyFontSize > 0 ? style.subKeyFontSize : 6.0;
+		CGFloat transitionSubKeyFontSize =
+		    style.transitionSubKeyFontSize > 0 ? style.transitionSubKeyFontSize : subKeyFontSize;
+		NSString *subKeyFontFamily = nil;
+		if (style.subKeyFontFamily) {
+			subKeyFontFamily = @(style.subKeyFontFamily);
+			if (subKeyFontFamily.length == 0)
+				subKeyFontFamily = nil;
+		}
+		NSString *subKeyTextHex = style.subKeyTextColor ? @(style.subKeyTextColor) : nil;
+
+		NSString *subKeyKeysStr = style.subKeyKeys ? @(style.subKeyKeys) : nil;
+		NSMutableArray<NSString *> *subKeyLabels = nil;
+		if (subKeyKeysStr && subKeyKeysStr.length > 0) {
+			subKeyLabels = [NSMutableArray arrayWithCapacity:subKeyKeysStr.length];
+			[subKeyKeysStr
+			    enumerateSubstringsInRange:NSMakeRange(0, subKeyKeysStr.length)
+			                       options:NSStringEnumerationByComposedCharacterSequences
+			                    usingBlock:^(
+			                        NSString *substring, NSRange substringRange, NSRange enclosingRange, BOOL *stop) {
+				                    [subKeyLabels addObject:substring];
+			                    }];
+		}
+
+		dispatch_async(dispatch_get_main_queue(), ^{
+			@autoreleasepool {
+				BOOL gridFamilyChanged =
+				    (fontFamily != controller.overlayView.cachedGridFontFamily &&
+					 ![fontFamily isEqualToString:controller.overlayView.cachedGridFontFamily]);
+				if (gridFamilyChanged || fontSize != controller.overlayView.cachedGridFontSize) {
+					NSFont *font = nil;
+					if (fontFamily && [fontFamily length] > 0) {
+						font = [controller.overlayView resolveFont:fontFamily size:fontSize bold:NO];
+					}
+					if (!font) {
+						font = [NSFont systemFontOfSize:fontSize];
+					}
+					controller.overlayView.gridFont = font;
+					controller.overlayView.cachedGridFontFamily = fontFamily;
+					controller.overlayView.cachedGridFontSize = fontSize;
+				}
+
+				controller.overlayView.gridBackgroundColor = [controller.overlayView colorFromHex:bgHex
+				                                                                     defaultColor:[NSColor whiteColor]];
+				controller.overlayView.gridLabelBackgroundColor =
+				    [controller.overlayView colorFromHex:labelBgHex
+				                            defaultColor:[[NSColor colorWithRed:1.0 green:0.84 blue:0.0
+				                                                          alpha:1.0] colorWithAlphaComponent:0.8]];
+				controller.overlayView.gridTextColor = [controller.overlayView colorFromHex:textHex
+				                                                               defaultColor:[NSColor blackColor]];
+				controller.overlayView.gridMatchedTextColor = [controller.overlayView colorFromHex:matchedTextHex
+				                                                                      defaultColor:[NSColor blueColor]];
+				controller.overlayView.gridMatchedBackgroundColor =
+				    [controller.overlayView colorFromHex:matchedBgHex defaultColor:[NSColor blueColor]];
+				controller.overlayView.gridMatchedBorderColor =
+				    [controller.overlayView colorFromHex:matchedBorderHex defaultColor:[NSColor blueColor]];
+				controller.overlayView.gridBorderColor = [controller.overlayView colorFromHex:borderHex
+				                                                                 defaultColor:[NSColor grayColor]];
+
+				controller.overlayView.gridBorderWidth = borderWidth > 0 ? borderWidth : 1.0;
+				controller.overlayView.gridDrawLabelBackground = drawLabelBackground;
+				controller.overlayView.gridLabelBackgroundPaddingX = labelBackgroundPaddingX;
+				controller.overlayView.gridLabelBackgroundPaddingY = labelBackgroundPaddingY;
+				controller.overlayView.gridLabelBackgroundBorderRadius = labelBackgroundBorderRadius;
+				controller.overlayView.gridLabelBackgroundBorderWidth = labelBackgroundBorderWidth;
+				controller.overlayView.gridHideLabel = hideLabel;
+				controller.overlayView.gridDrawSubKeyPreview = drawSubKeyPreview;
+				controller.overlayView.gridSubKeyCols = subKeyGridCols;
+				controller.overlayView.gridSubKeyRows = subKeyGridRows;
+				controller.overlayView.gridSubKeyLabels = subKeyLabels;
+				if (drawSubKeyPreview) {
+					if (subKeyFontSize != controller.overlayView.cachedGridSubKeyFontSize ||
+					    (subKeyFontFamily != controller.overlayView.cachedGridSubKeyFontFamily &&
+					     ![subKeyFontFamily isEqualToString:controller.overlayView.cachedGridSubKeyFontFamily])) {
+						NSFont *subFont = nil;
+						if (subKeyFontFamily && [subKeyFontFamily length] > 0) {
+							subFont = [controller.overlayView resolveFont:subKeyFontFamily size:subKeyFontSize bold:NO];
+						}
+						if (!subFont) {
+							subFont = [NSFont systemFontOfSize:subKeyFontSize];
+						}
+						controller.overlayView.gridSubKeyFont = subFont;
+						controller.overlayView.cachedGridSubKeyFontSize = subKeyFontSize;
+						controller.overlayView.cachedGridSubKeyFontFamily = subKeyFontFamily;
+					}
+					controller.overlayView.gridSubKeyTextColor =
+					    [controller.overlayView colorFromHex:subKeyTextHex defaultColor:[NSColor grayColor]];
+				}
+
+				// Held for the whole transition. Fonts are cached by size.
+				controller.overlayView.gridTransitionHideLabel = transitionHideLabel;
+				controller.overlayView.gridTransitionFont =
+				    transitionHideLabel
+				        ? nil
+				        : [controller.overlayView transitionFontForFamily:fontFamily size:transitionFontSize];
+				controller.overlayView.gridTransitionHideSubKeyPreview = transitionHideSubKeyPreview;
+				controller.overlayView.gridTransitionSubKeyFont =
+				    (drawSubKeyPreview && !transitionHideSubKeyPreview)
+				        ? [controller.overlayView transitionFontForFamily:subKeyFontFamily
+				                                                     size:transitionSubKeyFontSize]
+				        : nil;
+
+				controller.overlayView.cachedGridTextColor = controller.overlayView.gridTextColor;
+				controller.overlayView.cachedGridMatchedTextColor = controller.overlayView.gridMatchedTextColor;
+				[controller.overlayView startGridTransitionToCells:cellItems duration:duration];
+			}
+		});
+	}
+}
+
+/// Update the typed match prefix. Only cells whose match changed redraw.
+/// @param window Overlay window handle
+/// @param prefix Match prefix
+void NeruUpdateGridMatchPrefix(OverlayWindow window, const char *prefix) {
+	@autoreleasepool {
+		if (!window)
+			return;
+
+		OverlayWindowController *controller = (__bridge OverlayWindowController *)window;
+		NSString *prefixStr = prefix ? @(prefix) : @"";
+
+		dispatch_async(dispatch_get_main_queue(), ^{
+			@autoreleasepool {
+				OverlayView *view = controller.overlayView;
+				NSUInteger cellCount = [view.gridCells count];
+				if (cellCount == 0)
+					return;
+
+				NSUInteger prefixLen = [prefixStr length];
+				BOOL anyChanged = NO;
+				for (GridCellItem *cellItem in view.gridCells) {
+					NSString *label = cellItem.label ?: @"";
+					BOOL newIsMatched = (prefixLen > 0 && [label hasPrefix:prefixStr]);
+					int newMatchedPrefixLength = newIsMatched ? (int)prefixLen : 0;
+					if (cellItem.isMatched != newIsMatched || cellItem.matchedPrefixLength != newMatchedPrefixLength) {
+						cellItem.isMatched = newIsMatched;
+						cellItem.matchedPrefixLength = newMatchedPrefixLength;
+						anyChanged = YES;
+					}
+				}
+
+				if (view.pendingHideUnmatched && !view.hideUnmatched) {
+					view.hideUnmatched = YES;
+					anyChanged = YES;
+				}
+				view.pendingHideUnmatched = NO;
+
+				if (anyChanged) {
+					[view setNeedsDisplay:YES];
+				}
+			}
+		});
+	}
+}
+
+/// Set overlay level
+/// @param window Overlay window handle
+/// @param level Overlay level
+void NeruSetOverlayLevel(OverlayWindow window, int level) {
+	if (!window)
+		return;
+
+	OverlayWindowController *controller = (__bridge OverlayWindowController *)window;
+
+	if ([NSThread isMainThread]) {
+		[controller.window setLevel:level];
+	} else {
+		dispatch_async(dispatch_get_main_queue(), ^{
+			@autoreleasepool {
+				[controller.window setLevel:level];
+			}
+		});
+	}
+}
+
+/// Set hide unmatched cells
+/// @param window Overlay window handle
+/// @param hide Hide unmatched cells (1 = yes, 0 = no)
+void NeruSetHideUnmatched(OverlayWindow window, int hide) {
+	if (!window)
+		return;
+
+	OverlayWindowController *controller = (__bridge OverlayWindowController *)window;
+
+	// Hiding waits for the next match update, as on Linux and Windows, or a
+	// frame drawn first would hide every cell. Showing applies now.
+	dispatch_async(dispatch_get_main_queue(), ^{
+		@autoreleasepool {
+			OverlayView *view = controller.overlayView;
+			view.pendingHideUnmatched = hide ? YES : NO;
+			if (hide || !view.hideUnmatched)
+				return;
+			view.hideUnmatched = NO;
+			[view setNeedsDisplay:YES];
+		}
+	});
+}
+
+/// Set whether screen sharing sees the overlay.
+/// @param window Overlay window handle
+/// @param sharingType Sharing type: 0 = NSWindowSharingNone (hidden), 1 = NSWindowSharingReadOnly (visible)
+void NeruSetOverlaySharingType(OverlayWindow window, int sharingType) {
+	if (!window)
+		return;
+
+	OverlayWindowController *controller = (__bridge OverlayWindowController *)window;
+
+	dispatch_async(dispatch_get_main_queue(), ^{
+		@autoreleasepool {
+			controller.sharingType = sharingType;
+			[controller.window setSharingType:sharingType];
+		}
+	});
+}
+
+/// Add, update and remove specific cells without clearing the overlay.
+/// @param window Overlay window handle
+/// @param cellsToAdd Array of grid cells to add or update
+/// @param addCount Number of cells to add/update
+/// @param cellsToRemove Array of cell bounds to remove (by matching bounds)
+/// @param removeCount Number of cells to remove
+/// @param style Grid cell style (used for new/updated cells)
+void NeruDrawIncrementGrid(
+    OverlayWindow window, GridCell *cellsToAdd, int addCount, CGRect *cellsToRemove, int removeCount,
+    GridCellStyle style) {
+	@autoreleasepool {
+		if (!window)
+			return;
+
+		OverlayWindowController *controller = (__bridge OverlayWindowController *)window;
+
+		// Building items is thread safe.
+		NSMutableArray<GridCellItem *> *cellItemsToAdd = nil;
+		if (cellsToAdd && addCount > 0) {
+			cellItemsToAdd = buildGridCellItems(cellsToAdd, addCount);
+		}
+
+		NSMutableArray *boundsToRemove = nil;
+		if (cellsToRemove && removeCount > 0) {
+			boundsToRemove = [NSMutableArray arrayWithCapacity:removeCount];
+			for (int i = 0; i < removeCount; i++) {
+				NSValue *boundsValue = [NSValue valueWithRect:NSRectFromCGRect(cellsToRemove[i])];
+				[boundsToRemove addObject:boundsValue];
+			}
+		}
+
+		// Copy the style before the async block.
+		CGFloat fontSize = style.fontSize > 0 ? style.fontSize : kDefaultGridFontSize;
+		NSString *fontFamily = nil;
+		if (style.fontFamily) {
+			fontFamily = @(style.fontFamily);
+			if (fontFamily.length == 0)
+				fontFamily = nil;
+		}
+		NSString *bgHex = style.backgroundColor ? @(style.backgroundColor) : nil;
+		NSString *labelBgHex = style.labelBackgroundColor ? @(style.labelBackgroundColor) : nil;
+		NSString *textHex = style.textColor ? @(style.textColor) : nil;
+		NSString *matchedTextHex = style.matchedTextColor ? @(style.matchedTextColor) : nil;
+		NSString *matchedBgHex = style.matchedBackgroundColor ? @(style.matchedBackgroundColor) : nil;
+		NSString *matchedBorderHex = style.matchedBorderColor ? @(style.matchedBorderColor) : nil;
+		NSString *borderHex = style.borderColor ? @(style.borderColor) : nil;
+		int borderWidth = style.borderWidth;
+		BOOL drawLabelBackground = style.drawLabelBackground ? YES : NO;
+		CGFloat labelBackgroundPaddingX = style.labelBackgroundPaddingX;
+		CGFloat labelBackgroundPaddingY = style.labelBackgroundPaddingY;
+		CGFloat labelBackgroundBorderRadius = style.labelBackgroundBorderRadius;
+		CGFloat labelBackgroundBorderWidth = style.labelBackgroundBorderWidth;
+
+		dispatch_async(dispatch_get_main_queue(), ^{
+			@autoreleasepool {
+				// Rebuild the font only when family or size changed.
+				BOOL gridFamilyChanged =
+				    (fontFamily != controller.overlayView.cachedGridFontFamily &&
+					 ![fontFamily isEqualToString:controller.overlayView.cachedGridFontFamily]);
+				if (gridFamilyChanged || fontSize != controller.overlayView.cachedGridFontSize) {
+					NSFont *font = nil;
+					if (fontFamily && [fontFamily length] > 0) {
+						font = [controller.overlayView resolveFont:fontFamily size:fontSize bold:NO];
+					}
+					if (!font)
+						font = [NSFont systemFontOfSize:fontSize];
+					controller.overlayView.gridFont = font;
+					controller.overlayView.cachedGridFontFamily = fontFamily;
+					controller.overlayView.cachedGridFontSize = fontSize;
+				}
+
+				// Colors only when provided.
+				if (bgHex) {
+					controller.overlayView.gridBackgroundColor =
+					    [controller.overlayView colorFromHex:bgHex defaultColor:[NSColor whiteColor]];
+				}
+				if (labelBgHex) {
+					controller.overlayView.gridLabelBackgroundColor =
+					    [controller.overlayView colorFromHex:labelBgHex
+					                            defaultColor:[[NSColor colorWithRed:1.0 green:0.84 blue:0.0
+					                                                          alpha:1.0] colorWithAlphaComponent:0.8]];
+				}
+				if (textHex) {
+					controller.overlayView.gridTextColor = [controller.overlayView colorFromHex:textHex
+					                                                               defaultColor:[NSColor blackColor]];
+				}
+				if (matchedTextHex) {
+					controller.overlayView.gridMatchedTextColor =
+					    [controller.overlayView colorFromHex:matchedTextHex defaultColor:[NSColor blueColor]];
+				}
+				if (matchedBgHex) {
+					controller.overlayView.gridMatchedBackgroundColor =
+					    [controller.overlayView colorFromHex:matchedBgHex defaultColor:[NSColor blueColor]];
+				}
+				if (matchedBorderHex) {
+					controller.overlayView.gridMatchedBorderColor =
+					    [controller.overlayView colorFromHex:matchedBorderHex defaultColor:[NSColor blueColor]];
+				}
+				if (borderHex) {
+					controller.overlayView.gridBorderColor = [controller.overlayView colorFromHex:borderHex
+					                                                                 defaultColor:[NSColor grayColor]];
+				}
+
+				// Outside the color guard so a borderWidth change applies by itself.
+				if (borderWidth > 0) {
+					controller.overlayView.gridBorderWidth = borderWidth;
+				}
+				controller.overlayView.gridDrawLabelBackground = drawLabelBackground;
+				controller.overlayView.gridLabelBackgroundPaddingX = labelBackgroundPaddingX;
+				controller.overlayView.gridLabelBackgroundPaddingY = labelBackgroundPaddingY;
+				controller.overlayView.gridLabelBackgroundBorderRadius = labelBackgroundBorderRadius;
+				controller.overlayView.gridLabelBackgroundBorderWidth = labelBackgroundBorderWidth;
+
+				controller.overlayView.cachedGridTextColor = controller.overlayView.gridTextColor;
+				controller.overlayView.cachedGridMatchedTextColor = controller.overlayView.gridMatchedTextColor;
+				[controller.overlayView cancelGridTransition];
+				[controller.overlayView cancelCursorIndicatorTransition];
+
+				if (boundsToRemove && [boundsToRemove count] > 0) {
+					// Set of bounds keys for O(1) lookup.
+					NSMutableSet *boundsToRemoveSet = [NSMutableSet setWithCapacity:[boundsToRemove count]];
+					for (NSValue *removeBoundsValue in boundsToRemove) {
+						NSRect removeBounds = [removeBoundsValue rectValue];
+						NSString *key = [NSString stringWithFormat:@"%.6f,%.6f,%.6f,%.6f", removeBounds.origin.x,
+						                                           removeBounds.origin.y, removeBounds.size.width,
+						                                           removeBounds.size.height];
+						[boundsToRemoveSet addObject:key];
+					}
+
+					NSMutableArray<GridCellItem *> *cellsToKeep =
+					    [NSMutableArray arrayWithCapacity:[controller.overlayView.gridCells count]];
+					for (GridCellItem *cellItem in controller.overlayView.gridCells) {
+						NSRect cellBounds = cellItem.bounds;
+						NSString *cellKey =
+						    [NSString stringWithFormat:@"%.6f,%.6f,%.6f,%.6f", cellBounds.origin.x, cellBounds.origin.y,
+						                               cellBounds.size.width, cellBounds.size.height];
+						if (![boundsToRemoveSet containsObject:cellKey]) {
+							[cellsToKeep addObject:cellItem];
+						}
+					}
+					controller.overlayView.gridCells = cellsToKeep;
+				}
+
+				if (cellItemsToAdd && [cellItemsToAdd count] > 0) {
+					// Existing cells by bounds.
+					NSMutableDictionary *cellsByBounds =
+					    [NSMutableDictionary dictionaryWithCapacity:[controller.overlayView.gridCells count]];
+					for (GridCellItem *cellItem in controller.overlayView.gridCells) {
+						NSRect bounds = cellItem.bounds;
+						NSString *key =
+						    [NSString stringWithFormat:@"%.6f,%.6f,%.6f,%.6f", bounds.origin.x, bounds.origin.y,
+						                               bounds.size.width, bounds.size.height];
+						cellsByBounds[key] = cellItem;
+					}
+
+					for (GridCellItem *newCellItem in cellItemsToAdd) {
+						NSRect newBounds = newCellItem.bounds;
+						NSString *key =
+						    [NSString stringWithFormat:@"%.6f,%.6f,%.6f,%.6f", newBounds.origin.x, newBounds.origin.y,
+						                               newBounds.size.width, newBounds.size.height];
+						GridCellItem *existingCell = cellsByBounds[key];
+						if (existingCell) {
+							NSUInteger index = [controller.overlayView.gridCells indexOfObjectIdenticalTo:existingCell];
+							if (index != NSNotFound) {
+								controller.overlayView.gridCells[index] = newCellItem;
+							}
+						} else {
+							[controller.overlayView.gridCells addObject:newCellItem];
+						}
+					}
+				}
+
+				[controller.overlayView setNeedsDisplay:YES];
+			}
+		});
+	}
+}
+
+/// Show the virtual cursor indicator, the configured character in its font and
+/// color, at position.
+/// @param window Overlay window handle
+/// @param position Indicator center position in overlay coordinates
+/// @param style Indicator style
+void NeruShowCursorIndicator(OverlayWindow window, CGPoint position, CursorIndicatorStyle style) {
+	@autoreleasepool {
+		if (!window)
+			return;
+
+		OverlayWindowController *controller = (__bridge OverlayWindowController *)window;
+
+		NSString *labelChar = style.labelChar ? @(style.labelChar) : @"\u25CF";
+		NSString *fontFamily = style.fontFamily ? @(style.fontFamily) : nil;
+		NSString *textHex = style.textColor ? @(style.textColor) : nil;
+
+		CGFloat fontSize = style.fontSize > 0 ? (CGFloat)style.fontSize : 8.0;
+
+		dispatch_async(dispatch_get_main_queue(), ^{
+			@autoreleasepool {
+				NSPoint nextPosition = NSMakePoint(position.x, position.y);
+				if (controller.overlayView.gridTransitionActive && controller.overlayView.cursorIndicatorVisible) {
+					controller.overlayView.cursorIndicatorFromPosition =
+					    [controller.overlayView currentCursorIndicatorPosition];
+					controller.overlayView.cursorIndicatorToPosition = nextPosition;
+					controller.overlayView.cursorIndicatorTransitionActive = YES;
+				} else {
+					[controller.overlayView cancelCursorIndicatorTransition];
+				}
+
+				controller.overlayView.cursorIndicatorVisible = YES;
+				controller.overlayView.cursorIndicatorPosition = nextPosition;
+				controller.overlayView.cursorIndicatorLabel = labelChar;
+
+				NSFont *font = nil;
+				if (fontFamily.length > 0) {
+					font = [controller.overlayView resolveFont:fontFamily size:fontSize bold:NO];
+				}
+				if (!font) {
+					font = [NSFont systemFontOfSize:fontSize];
+				}
+				controller.overlayView.cursorIndicatorFont = font;
+				controller.overlayView.cursorIndicatorTextColor =
+				    [controller.overlayView colorFromHex:textHex defaultColor:[NSColor whiteColor]];
+
+				[controller.overlayView setNeedsDisplay:YES];
+			}
+		});
+	}
+}
+
+static NSPoint NeruAppKitPointFromQuartzPoint(CGPoint point);
+
+/// Move a small overlay window onto the cursor and draw the virtual pointer.
+void NeruPositionAndDrawVirtualPointer(
+    OverlayWindow window, double absoluteX, double absoluteY, CursorIndicatorStyle style) {
+	@autoreleasepool {
+		if (!window)
+			return;
+
+		OverlayWindowController *controller = (__bridge OverlayWindowController *)window;
+
+		NSString *labelChar = style.labelChar ? @(style.labelChar) : @"\u25CF";
+		NSString *fontFamily = style.fontFamily ? @(style.fontFamily) : nil;
+		NSString *textHex = style.textColor ? @(style.textColor) : nil;
+		CGFloat margin = 2.0;
+
+		CGFloat fontSize = style.fontSize > 0 ? (CGFloat)style.fontSize : 8.0;
+
+		// Measure the glyph, since "⬤" or "◆" can exceed fontSize. Resolve like
+		// resolveFont:size:bold: without bold so it matches the drawn font.
+		NSFont *measureFont = nil;
+		if (fontFamily.length > 0) {
+			measureFont = [NSFont fontWithName:fontFamily size:fontSize];
+			if (!measureFont) {
+				NSFontManager *fm = [NSFontManager sharedFontManager];
+				measureFont = [fm fontWithFamily:fontFamily traits:0 weight:5 size:fontSize];
+			}
+		}
+		if (!measureFont) {
+			measureFont = [NSFont systemFontOfSize:fontSize];
+		}
+		NSSize labelSize = [labelChar sizeWithAttributes:@{NSFontAttributeName : measureFont}];
+		CGFloat textDimension = MAX(labelSize.width, labelSize.height);
+		CGFloat windowSize = textDimension + margin * 2.0;
+
+		dispatch_async(dispatch_get_main_queue(), ^{
+			@autoreleasepool {
+				CGPoint desiredCenter = CGPointMake(absoluteX, absoluteY);
+				NSPoint appKitCenter = NeruAppKitPointFromQuartzPoint(desiredCenter);
+
+				NSScreen *cursorScreen = NeruScreenContainingQuartzPoint(desiredCenter);
+				if (cursorScreen != nil) {
+					NSRect screenFrame = cursorScreen.frame;
+					CGFloat half = windowSize / 2.0;
+					CGFloat minX = screenFrame.origin.x + half;
+					CGFloat maxX = NSMaxX(screenFrame) - half;
+					CGFloat minY = screenFrame.origin.y + half;
+					CGFloat maxY = NSMaxY(screenFrame) - half;
+					if (minX <= maxX) {
+						appKitCenter.x = MAX(minX, MIN(appKitCenter.x, maxX));
+					}
+					if (minY <= maxY) {
+						appKitCenter.y = MAX(minY, MIN(appKitCenter.y, maxY));
+					}
+				}
+
+				NSRect frame = NSMakeRect(
+				    appKitCenter.x - windowSize / 2.0, appKitCenter.y - windowSize / 2.0, windowSize, windowSize);
+
+				[controller.window setFrame:frame display:NO];
+				[controller.overlayView setFrame:NSMakeRect(0, 0, windowSize, windowSize)];
+				NeruOrderOverlayWindowIfDrawable(controller, NO);
+
+				[controller.overlayView cancelCursorIndicatorTransition];
+				controller.overlayView.cursorIndicatorVisible = YES;
+				controller.overlayView.cursorIndicatorPosition = NSMakePoint(windowSize / 2.0, windowSize / 2.0);
+				controller.overlayView.cursorIndicatorLabel = labelChar;
+
+				NSFont *font = nil;
+				if (fontFamily.length > 0) {
+					font = [controller.overlayView resolveFont:fontFamily size:fontSize bold:NO];
+				}
+				if (!font) {
+					font = [NSFont systemFontOfSize:fontSize];
+				}
+				controller.overlayView.cursorIndicatorFont = font;
+				controller.overlayView.cursorIndicatorTextColor =
+				    [controller.overlayView colorFromHex:textHex defaultColor:[NSColor whiteColor]];
+
+				[controller.overlayView setNeedsDisplay:YES];
+			}
+		});
+	}
+}
+
+/// Hide the virtual cursor indicator.
+/// @param window Overlay window handle
+void NeruHideCursorIndicator(OverlayWindow window) {
+	if (!window)
+		return;
+
+	OverlayWindowController *controller = (__bridge OverlayWindowController *)window;
+
+	dispatch_async(dispatch_get_main_queue(), ^{
+		@autoreleasepool {
+			if (!controller.overlayView.cursorIndicatorVisible)
+				return;
+
+			[controller.overlayView cancelCursorIndicatorTransition];
+			controller.overlayView.cursorIndicatorVisible = NO;
+			[controller.overlayView setNeedsDisplay:YES];
+		}
+	});
+}
+
+static NSColor *NeruColorFromHexString(NSString *hexString, NSColor *defaultColor) {
+	if (!hexString || hexString.length == 0)
+		return defaultColor;
+
+	NSString *hex =
+	    [hexString stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"#"]];
+	unsigned int alpha = 255;
+	unsigned int red = 255;
+	unsigned int green = 255;
+	unsigned int blue = 255;
+
+	if (hex.length == 8) {
+		[[NSScanner scannerWithString:[hex substringWithRange:NSMakeRange(0, 2)]] scanHexInt:&alpha];
+		[[NSScanner scannerWithString:[hex substringWithRange:NSMakeRange(2, 2)]] scanHexInt:&red];
+		[[NSScanner scannerWithString:[hex substringWithRange:NSMakeRange(4, 2)]] scanHexInt:&green];
+		[[NSScanner scannerWithString:[hex substringWithRange:NSMakeRange(6, 2)]] scanHexInt:&blue];
+	} else if (hex.length == 6) {
+		[[NSScanner scannerWithString:[hex substringWithRange:NSMakeRange(0, 2)]] scanHexInt:&red];
+		[[NSScanner scannerWithString:[hex substringWithRange:NSMakeRange(2, 2)]] scanHexInt:&green];
+		[[NSScanner scannerWithString:[hex substringWithRange:NSMakeRange(4, 2)]] scanHexInt:&blue];
+	} else if (hex.length == 3) {
+		unichar r = [hex characterAtIndex:0];
+		unichar g = [hex characterAtIndex:1];
+		unichar b = [hex characterAtIndex:2];
+		NSString *expanded = [NSString stringWithFormat:@"%C%C%C%C%C%C", r, r, g, g, b, b];
+		return NeruColorFromHexString(expanded, defaultColor);
+	} else {
+		return defaultColor;
+	}
+
+	return [NSColor colorWithRed:(CGFloat)red / 255.0
+	                       green:(CGFloat)green / 255.0
+	                        blue:(CGFloat)blue / 255.0
+	                       alpha:(CGFloat)alpha / 255.0];
+}
+
+static CAMediaTimingFunction *NeruTimingFunction(NSString *easing) {
+	if ([easing isEqualToString:@"linear"])
+		return [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
+	if ([easing isEqualToString:@"ease_in"])
+		return [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn];
+	if ([easing isEqualToString:@"ease_in_out"])
+		return [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+
+	return [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+}
+
+static NSPoint NeruAppKitPointFromQuartzPoint(CGPoint point) {
+	CGDirectDisplayID displayID = 0;
+	uint32_t displayCount = 0;
+	CGGetDisplaysWithPoint(point, 1, &displayID, &displayCount);
+
+	if (displayCount == 0) {
+		CGFloat primaryHeight = NSScreen.screens.firstObject.frame.size.height;
+		return NSMakePoint(point.x, primaryHeight - point.y);
+	}
+
+	CGRect displayBounds = CGDisplayBounds(displayID);
+	for (NSScreen *screen in [NSScreen screens]) {
+		NSNumber *screenNumber = screen.deviceDescription[@"NSScreenNumber"];
+		if (screenNumber.unsignedIntValue != displayID)
+			continue;
+
+		CGFloat localX = point.x - displayBounds.origin.x;
+		CGFloat localY = point.y - displayBounds.origin.y;
+		return NSMakePoint(screen.frame.origin.x + localX, NSMaxY(screen.frame) - localY);
+	}
+
+	CGFloat primaryHeight = NSScreen.screens.firstObject.frame.size.height;
+	return NSMakePoint(point.x, primaryHeight - point.y);
+}
+
+/// Center the window on a Quartz point and clamp it to one display. A window
+/// straddling two flips its `screen` and contentsScale near the edge, which
+/// flickers. Main thread only.
+static void positionOverlayToFitHint(
+    OverlayWindowController *controller, double absoluteX, double absoluteY, const char *label, HintStyle style,
+    double *outWidth, double *outHeight) {
+	@autoreleasepool {
+		NSString *fontFamily = style.fontFamily ? @(style.fontFamily) : @"";
+		CGFloat fontSize = style.fontSize > 0 ? style.fontSize : kDefaultHintFontSize;
+		NSFont *font = nil;
+		if ([fontFamily length] > 0) {
+			font = [controller.overlayView resolveFont:fontFamily size:fontSize bold:YES];
+		}
+		if (!font) {
+			font = [NSFont boldSystemFontOfSize:fontSize];
+		}
+
+		NSMutableAttributedString *attrString = [[NSMutableAttributedString alloc] initWithString:@(label)];
+		NSRange fullRange = NSMakeRange(0, attrString.length);
+		[attrString setAttributes:@{NSFontAttributeName : font} range:fullRange];
+		NSSize textSize = [attrString size];
+
+		CGFloat paddingX = style.paddingX >= 0.0 ? style.paddingX : MAX(4.0, round(fontSize * 0.4));
+		CGFloat paddingY = style.paddingY >= 0.0 ? style.paddingY : MAX(2.0, round(fontSize * 0.2));
+		CGFloat borderWidth = style.borderWidth >= 0 ? style.borderWidth : 1.0;
+
+		CGFloat contentWidth = textSize.width + (paddingX * 2);
+		CGFloat contentHeight = textSize.height + (paddingY * 2);
+		CGFloat boxWidth = MAX(contentWidth, contentHeight);
+		CGFloat boxHeight = contentHeight;
+
+		// Margin for border antialiasing.
+		CGFloat windowWidth = boxWidth + borderWidth * 2.0 + 4.0;
+		CGFloat windowHeight = boxHeight + borderWidth * 2.0 + 4.0;
+
+		CGPoint desiredCenter = CGPointMake(absoluteX, absoluteY);
+		NSPoint appKitCenter = NeruAppKitPointFromQuartzPoint(desiredCenter);
+
+		NSScreen *cursorScreen = NeruScreenContainingQuartzPoint(desiredCenter);
+		if (cursorScreen != nil) {
+			NSRect screenFrame = cursorScreen.frame;
+			CGFloat halfW = windowWidth / 2.0;
+			CGFloat halfH = windowHeight / 2.0;
+			CGFloat minX = screenFrame.origin.x + halfW;
+			CGFloat maxX = NSMaxX(screenFrame) - halfW;
+			CGFloat minY = screenFrame.origin.y + halfH;
+			CGFloat maxY = NSMaxY(screenFrame) - halfH;
+			if (minX <= maxX) {
+				appKitCenter.x = MAX(minX, MIN(appKitCenter.x, maxX));
+			}
+			if (minY <= maxY) {
+				appKitCenter.y = MAX(minY, MIN(appKitCenter.y, maxY));
+			}
+		}
+
+		NSRect frame = NSMakeRect(
+		    appKitCenter.x - windowWidth / 2.0, appKitCenter.y - windowHeight / 2.0, windowWidth, windowHeight);
+
+		[controller.window setFrame:frame display:NO];
+		NSRect viewFrame = NSMakeRect(0, 0, windowWidth, windowHeight);
+		[controller.overlayView setFrame:viewFrame];
+		NeruOrderOverlayWindowIfDrawable(controller, NO);
+
+		if (outWidth)
+			*outWidth = (double)windowWidth;
+		if (outHeight)
+			*outHeight = (double)windowHeight;
+	}
+}
+
+void NeruShowHintIndicator(
+    OverlayWindow window, double absoluteX, double absoluteY, const char *label, HintStyle style) {
+	if (!window || !label)
+		return;
+
+	// The caller frees label and the style strings on return, so copy them.
+	// Never wait on main here. A mode exit waits for the indicator poller while
+	// holding the handler lock.
+	char *labelCopy = strdup(label);
+	HintStyle styleCopy = copy_hint_style(style);
+	OverlayWindowController *controller = (__bridge OverlayWindowController *)window;
+
+	void (^showBlock)(void) = ^{
+		double width = 0;
+		double height = 0;
+		positionOverlayToFitHint(controller, absoluteX, absoluteY, labelCopy, styleCopy, &width, &height);
+
+		HintData hint = {
+		    .label = labelCopy,
+		    .position = CGPointMake(width / 2, height / 2),
+		    .size = CGSizeMake(width, height),
+		    .matchedPrefixLength = 0,
+		};
+		NeruDrawHints((__bridge OverlayWindow)controller, &hint, 1, styleCopy);
+
+		free(labelCopy);
+		free_hint_style_strings(&styleCopy);
+	};
+
+	if ([NSThread isMainThread]) {
+		showBlock();
+	} else {
+		dispatch_async(dispatch_get_main_queue(), showBlock);
+	}
+}
+
+static _Atomic int _NeruMouseActionPanelCount = 0;
+static const int _NeruMaxMouseActionPanels = 10;
+static NSMutableSet *_NeruMouseActionPanels;
+static dispatch_once_t _NeruMouseActionPanelsOnceToken;
+
+/// Show a transient mouse action indicator in its own overlay window.
+/// @param position Global cursor position in Quartz coordinates
+/// @param style Indicator style
+void NeruShowMouseActionIndicator(CGPoint position, MouseActionIndicatorStyle style) {
+	@autoreleasepool {
+		NSString *backgroundHex = style.backgroundColor ? @(style.backgroundColor) : nil;
+		NSString *borderHex = style.borderColor ? @(style.borderColor) : nil;
+		NSString *shape = style.shape ? @(style.shape) : @"circle";
+		NSString *easing = style.easing ? @(style.easing) : @"ease_out";
+
+		dispatch_once(&_NeruMouseActionPanelsOnceToken, ^{
+			_NeruMouseActionPanels = [NSMutableSet set];
+		});
+
+		dispatch_async(dispatch_get_main_queue(), ^{
+			@autoreleasepool {
+				if (atomic_load(&_NeruMouseActionPanelCount) >= _NeruMaxMouseActionPanels) {
+					return;
+				}
+				CGFloat size = MAX(style.size, 1);
+				CGFloat endScale = style.endScale > 0 ? style.endScale : 1.0;
+				CGFloat maxScale = MAX(style.startScale > 0 ? style.startScale : 1.0, MAX(endScale, 1.0));
+				CGFloat canvasSize = ceil(size * maxScale + MAX(style.borderWidth, 0) * 4.0);
+				NSPoint center = NeruAppKitPointFromQuartzPoint(position);
+				NSRect frame =
+				    NSMakeRect(center.x - canvasSize / 2.0, center.y - canvasSize / 2.0, canvasSize, canvasSize);
+
+				NSPanel *panel = [[NSPanel alloc]
+				    initWithContentRect:frame
+				              styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+				                backing:NSBackingStoreBuffered
+				                  defer:NO];
+				[panel setHidesOnDeactivate:NO];
+				[panel setReleasedWhenClosed:NO];
+				[panel setTitle:@"neru-overlay"];
+				[panel setLevel:kCGMaximumWindowLevel];
+				[panel setOpaque:NO];
+				[panel setBackgroundColor:[NSColor clearColor]];
+				[panel setIgnoresMouseEvents:YES];
+				[panel setAcceptsMouseMovedEvents:NO];
+				[panel setHasShadow:NO];
+				[panel setSharingType:style.hideInScreenShare ? NSWindowSharingNone : NSWindowSharingReadOnly];
+				[panel setCollectionBehavior:NSWindowCollectionBehaviorCanJoinAllSpaces |
+				                             NSWindowCollectionBehaviorStationary |
+				                             NSWindowCollectionBehaviorFullScreenAuxiliary |
+				                             NSWindowCollectionBehaviorIgnoresCycle];
+				atomic_fetch_add(&_NeruMouseActionPanelCount, 1);
+				[_NeruMouseActionPanels addObject:panel];
+
+				NSView *view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, canvasSize, canvasSize)];
+				view.wantsLayer = YES;
+				view.layer.backgroundColor = NSColor.clearColor.CGColor;
+				[panel setContentView:view];
+
+				CGRect indicatorRect = CGRectMake((canvasSize - size) / 2.0, (canvasSize - size) / 2.0, size, size);
+				CGFloat cornerRadius = [shape isEqualToString:@"square"] ? MAX(size * 0.18, 2.0) : size / 2.0;
+
+				CAShapeLayer *layer = [CAShapeLayer layer];
+				layer.frame = view.bounds;
+				CGPathRef path = CGPathCreateWithRoundedRect(indicatorRect, cornerRadius, cornerRadius, NULL);
+				layer.path = path;
+				CGPathRelease(path);
+				layer.fillColor = NeruColorFromHexString(backgroundHex, [NSColor clearColor]).CGColor;
+				layer.strokeColor = NeruColorFromHexString(borderHex, [NSColor whiteColor]).CGColor;
+				layer.lineWidth = MAX(style.borderWidth, 0);
+				layer.opacity = style.startOpacity;
+				[view.layer addSublayer:layer];
+
+				[panel orderFrontRegardless];
+
+				CFTimeInterval duration = MAX(style.durationMS, 1) / 1000.0;
+				CAMediaTimingFunction *timing = NeruTimingFunction(easing);
+
+				CABasicAnimation *scaleAnimation = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
+				scaleAnimation.fromValue = @(style.startScale);
+				scaleAnimation.toValue = @(style.endScale);
+				scaleAnimation.duration = duration;
+				scaleAnimation.timingFunction = timing;
+
+				CABasicAnimation *opacityAnimation = [CABasicAnimation animationWithKeyPath:@"opacity"];
+				opacityAnimation.fromValue = @(style.startOpacity);
+				opacityAnimation.toValue = @(style.endOpacity);
+				opacityAnimation.duration = duration;
+				opacityAnimation.timingFunction = timing;
+
+				layer.transform = CATransform3DMakeScale(style.endScale, style.endScale, 1.0);
+				layer.opacity = style.endOpacity;
+				[layer addAnimation:scaleAnimation forKey:@"mouseActionScale"];
+				[layer addAnimation:opacityAnimation forKey:@"mouseActionOpacity"];
+
+				__weak NSPanel *weakPanel = panel;
+				dispatch_after(
+				    dispatch_time(DISPATCH_TIME_NOW, (int64_t)(duration * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+					    @autoreleasepool {
+						    NSPanel *strongPanel = weakPanel;
+						    if (!strongPanel)
+							    return;
+						    [strongPanel.contentView.layer removeAllAnimations];
+						    [strongPanel setContentView:nil];
+						    [strongPanel orderOut:nil];
+						    [strongPanel close];
+						    [_NeruMouseActionPanels removeObject:strongPanel];
+						    atomic_fetch_add(&_NeruMouseActionPanelCount, -1);
+					    }
+				    });
+			}
+		});
+	}
+}
+
+#pragma mark - System Cursor
+
+/// Private CGS API that lets a background process change the cursor.
+typedef int CGSConnectionID;
+CGError CGSSetConnectionProperty(CGSConnectionID cid, CGSConnectionID targetCID, CFStringRef key, CFTypeRef value);
+CGSConnectionID _CGSDefaultConnection(void);
+
+static void _NeruEnableCursorInBackground(void) {
+	static dispatch_once_t onceToken;
+	dispatch_once(&onceToken, ^{
+		CGSConnectionID cid = _CGSDefaultConnection();
+		CFStringRef key = CFSTR("SetsCursorInBackground");
+		CGSSetConnectionProperty(cid, cid, key, kCFBooleanTrue);
+	});
+}
+
+void NeruHideSystemCursor(void) {
+	dispatch_async(dispatch_get_main_queue(), ^{
+		_NeruEnableCursorInBackground();
+		CGDisplayHideCursor(kCGNullDirectDisplay);
+	});
+}
+
+void NeruShowSystemCursor(void) {
+	dispatch_async(dispatch_get_main_queue(), ^{
+		CGDisplayShowCursor(kCGNullDirectDisplay);
+	});
+}
+
+void NeruRehideSystemCursor(void) {
+	dispatch_async(dispatch_get_main_queue(), ^{
+		_NeruEnableCursorInBackground();
+		CGDisplayShowCursor(kCGNullDirectDisplay);
+		CGDisplayHideCursor(kCGNullDirectDisplay);
+	});
+}
+
+#pragma mark - Vim
+
+/// Copies count rects, or returns an empty array.
+static NSArray<NSValue *> *NeruVimRects(CGRect *rects, int count) {
+	NSMutableArray<NSValue *> *out = [NSMutableArray arrayWithCapacity:MAX(count, 0)];
+	for (int i = 0; rects && i < count; i++)
+		[out addObject:[NSValue valueWithRect:NSRectFromCGRect(rects[i])]];
+	return out;
+}
+
+/// A string from C, NULL to empty.
+static NSString *NeruVimString(const char *s) { return s ? (@(s) ?: @"") : @""; }
+
+/// Flips a top-left rect into the view's bottom-left space.
+static CGRect NeruVimFlip(CGRect r, CGFloat height) {
+	return CGRectMake(r.origin.x, height - r.origin.y - r.size.height, r.size.width, r.size.height);
+}
+
+/// A plain layer filling rect, stroked when border > 0.
+static CALayer *NeruVimBox(CGRect rect, NSColor *fill, NSColor *stroke, CGFloat border, CGFloat radius) {
+	CALayer *layer = [CALayer layer];
+	layer.frame = rect;
+	layer.backgroundColor = fill.CGColor;
+	layer.borderColor = stroke.CGColor;
+	layer.borderWidth = border;
+	layer.cornerRadius = radius;
+	return layer;
+}
+
+/// A text layer sized to its string, top left at origin.
+static CATextLayer *NeruVimText(NSAttributedString *text, CGPoint origin, CGFloat scale) {
+	CATextLayer *layer = [CATextLayer layer];
+	layer.string = text;
+	layer.contentsScale = scale;
+	NSSize size = [text size];
+	layer.frame = CGRectMake(origin.x, origin.y, ceil(size.width), ceil(size.height));
+	return layer;
+}
+
+/// configured if >= 0, else half the shorter side capped at 6, like a hint
+/// badge.
+static CGFloat NeruVimBadgeRadius(int configured, CGRect rect) {
+	CGFloat half = MIN(rect.size.width, rect.size.height) / 2;
+	return configured >= 0 ? MIN(configured, half) : MIN(half, 6);
+}
+
+/// Style of the jump labels, the lens and the notice, all drawn as hint
+/// badges.
+typedef struct {
+	NSFont *font;
+	NSFont *bold;
+	NSColor *fill;
+	NSColor *text;
+	NSColor *border;
+	CGFloat borderWidth;
+	CGFloat padX;
+	CGFloat padY;
+	int radius;
+} NeruVimBadgeStyle;
+
+/// A hint badge filling rect.
+static CALayer *NeruVimBadge(CGRect rect, NeruVimBadgeStyle badge) {
+	return NeruVimBox(rect, badge.fill, badge.border, badge.borderWidth, NeruVimBadgeRadius(badge.radius, rect));
+}
+
+/// A badge near the top of region with a spinner, bold title and detail line,
+/// for a visible wait. notice is "title\ndetail".
+static CALayer *NeruVimNotice(
+    NSString *notice, CGRect region, NSFont *font, NSFont *bold, NeruVimBadgeStyle badge, NSColor *accent,
+    CGFloat scale) {
+	NSArray<NSString *> *parts = [notice componentsSeparatedByString:@"\n"];
+	NSMutableAttributedString *text = [[NSMutableAttributedString alloc]
+	    initWithString:parts.firstObject
+	        attributes:@{NSFontAttributeName : bold, NSForegroundColorAttributeName : badge.text}];
+	if (parts.count > 1) {
+		NSString *detail = [@"\n" stringByAppendingString:[[parts subarrayWithRange:NSMakeRange(1, parts.count - 1)]
+		                                                      componentsJoinedByString:@"\n"]];
+		[text appendAttributedString:[[NSAttributedString alloc]
+		                                 initWithString:detail
+		                                     attributes:@{
+			                                     NSFontAttributeName : font,
+			                                     NSForegroundColorAttributeName : [badge.text
+			                                         colorWithAlphaComponent:badge.text.alphaComponent * 0.75]
+		                                     }]];
+	}
+
+	CGFloat pad = 14, spinner = 18, gap = 12;
+	NSSize size = [text size];
+	CGFloat w = ceil(size.width) + spinner + gap + 2 * pad, h = MAX(ceil(size.height), spinner) + 2 * pad;
+	CGFloat x = region.origin.x + MAX((region.size.width - w) / 2, 0);
+	// Below the title bar. The read region includes it.
+	CGFloat y = MAX(CGRectGetMaxY(region) - 56 - h, region.origin.y);
+	CALayer *card = NeruVimBadge(CGRectMake(x, y, w, h), badge);
+
+	CAShapeLayer *ring = [CAShapeLayer layer];
+	ring.frame = CGRectMake(pad, (h - spinner) / 2, spinner, spinner);
+	CGPathRef circle = CGPathCreateWithEllipseInRect(CGRectInset(CGRectMake(0, 0, spinner, spinner), 1.5, 1.5), NULL);
+	ring.path = circle;
+	CGPathRelease(circle);
+	ring.fillColor = [NSColor clearColor].CGColor;
+	ring.strokeColor = accent.CGColor;
+	ring.lineWidth = 2.5;
+	ring.lineCap = kCALineCapRound;
+	ring.strokeEnd = 0.7;
+	CABasicAnimation *turn = [CABasicAnimation animationWithKeyPath:@"transform.rotation.z"];
+	turn.fromValue = @0;
+	turn.toValue = @(-2 * M_PI);
+	turn.duration = 0.9;
+	turn.repeatCount = HUGE_VALF;
+	[ring addAnimation:turn forKey:@"turn"];
+	[card addSublayer:ring];
+
+	[card addSublayer:NeruVimText(text, CGPointMake(pad + spinner + gap, (h - ceil(size.height)) / 2), scale)];
+	return card;
+}
+
+/// text cut to width with an ellipsis, at the start when fromStart or else the
+/// end. Empty when not even an ellipsis fits. CATextLayer's truncation clips
+/// descenders.
+static NSString *NeruVimFit(NSString *text, NSDictionary *attributes, CGFloat width, BOOL fromStart) {
+	if ([[[NSAttributedString alloc] initWithString:text attributes:attributes] size].width <= width)
+		return text;
+
+	NSString * (^cut)(NSUInteger) = ^(NSUInteger keep) {
+		NSRange range =
+		    [text rangeOfComposedCharacterSequencesForRange:fromStart ? NSMakeRange(text.length - keep, keep)
+			                                                          : NSMakeRange(0, keep)];
+		NSString *kept = [text substringWithRange:range];
+		return fromStart ? [@"…" stringByAppendingString:kept] : [kept stringByAppendingString:@"…"];
+	};
+
+	NSUInteger low = 0, high = text.length;
+	while (low < high) {
+		NSUInteger mid = (low + high + 1) / 2;
+		if ([[[NSAttributedString alloc] initWithString:cut(mid) attributes:attributes] size].width <= width)
+			low = mid;
+		else
+			high = mid - 1;
+	}
+
+	return low == 0 ? @"" : cut(low);
+}
+
+/// The status bar along the bottom of region (flipped). It has a top rule, the
+/// mode chip at left, the status after it and the right status at the end. The
+/// status is cut short of the right status.
+static CALayer *NeruVimStatusBar(
+    CGRect region, NSString *mode, int kind, NSString *status, BOOL typed, NSString *right, NSFont *font, NSFont *bold,
+    NSColor *fill, NSColor *textColor, NSColor *rule, NSColor *modeColor, NSColor *visualColor, NSColor *onMode,
+    CGFloat scale) {
+	CGFloat pad = 6, inset = 3, chipPad = 8;
+	NSDictionary *plain = @{NSFontAttributeName : font, NSForegroundColorAttributeName : textColor};
+	CGFloat lineHeight = ceil([[NSAttributedString alloc] initWithString:@"M" attributes:plain].size.height);
+	CGFloat h = lineHeight + 2 * pad;
+	CGRect barRect = CGRectMake(region.origin.x, MAX(region.origin.y, 0), region.size.width, h);
+	CALayer *bar = NeruVimBox(barRect, fill, [NSColor clearColor], 0, 0);
+	[bar addSublayer:NeruVimBox(CGRectMake(0, h - 1, barRect.size.width, 1), rule, [NSColor clearColor], 0, 0)];
+
+	BOOL filled = kind == VimModeNormal || kind == VimModeVisual;
+	NSAttributedString *chipText = [[NSAttributedString alloc]
+	    initWithString:mode
+	        attributes:@{NSFontAttributeName : bold, NSForegroundColorAttributeName : filled ? onMode : textColor}];
+	NSSize chipSize = [chipText size];
+	CGRect chipRect = CGRectMake(pad, inset, ceil(chipSize.width) + 2 * chipPad, h - 2 * inset);
+	CGFloat chipRadius = NeruVimBadgeRadius(-1, chipRect);
+	CALayer *chip =
+	    filled
+	        ? NeruVimBox(chipRect, kind == VimModeNormal ? modeColor : visualColor, [NSColor clearColor], 0, chipRadius)
+	        : NeruVimBox(chipRect, [NSColor clearColor], rule, 1, chipRadius);
+	[chip addSublayer:NeruVimText(
+	                      chipText, CGPointMake(chipPad, (chipRect.size.height - ceil(chipSize.height)) / 2), scale)];
+	[bar addSublayer:chip];
+
+	// Text layers run from pad below the top to the bar's bottom. Fallback
+	// glyphs (the command line caret) are taller than measured and would clip.
+	CATextLayer * (^line)(NSString *, CGFloat, CGFloat) = ^(NSString *string, CGFloat x, CGFloat maxWidth) {
+		CATextLayer *text = NeruVimText(
+		    [[NSAttributedString alloc] initWithString:string attributes:plain], CGPointMake(x, pad), scale);
+		CGRect frame = text.frame;
+		frame.size.width = MIN(frame.size.width, maxWidth);
+		frame.size.height += frame.origin.y;
+		frame.origin.y = 0;
+		text.frame = frame;
+		return text;
+	};
+
+	CGFloat end = barRect.size.width - 2 * pad;
+	if (right.length > 0) {
+		CGFloat w = ceil([[[NSAttributedString alloc] initWithString:right attributes:plain] size].width);
+		[bar addSublayer:line(right, end - w, w)];
+		end -= w + 2 * pad;
+	}
+
+	CGFloat left = CGRectGetMaxX(chipRect) + 2 * pad;
+	NSString *shown = NeruVimFit(status, plain, end - left, typed);
+	if (shown.length > 0)
+		[bar addSublayer:line(shown, left, end - left)];
+
+	return bar;
+}
+
+void NeruDrawVim(OverlayWindow window, VimScene scene, VimStyle style) {
+	if (!window)
+		return;
+
+	// Runs on the calling Go thread, which has no pool.
+	@autoreleasepool {
+		OverlayWindowController *controller = (__bridge OverlayWindowController *)window;
+
+		CGRect region = scene.region;
+		CGRect cursor = scene.cursor;
+		BOOL pending = scene.pending != 0;
+		NSArray<NSValue *> *selection = NeruVimRects(scene.selection, scene.selectionCount);
+		NSArray<NSValue *> *matches = NeruVimRects(scene.matches, scene.matchCount);
+		CGRect container = scene.container;
+		CGRect block = scene.block;
+		int current = scene.currentMatch;
+		NSString *mode = NeruVimString(scene.mode);
+		int modeKind = scene.modeKind;
+		NSString *status = NeruVimString(scene.status);
+		NSString *statusRight = NeruVimString(scene.statusRight);
+		BOOL statusTyped = scene.statusTyped != 0;
+		NSString *lensBefore = NeruVimString(scene.lensBefore);
+		NSString *lensAt = NeruVimString(scene.lensAt);
+		NSString *lensAfter = NeruVimString(scene.lensAfter);
+		NSString *notice = NeruVimString(scene.notice);
+		NSArray<NSValue *> *labelBounds = NeruVimRects(scene.labelBounds, scene.labelCount);
+		NSMutableArray<NSString *> *labels = [NSMutableArray arrayWithCapacity:MAX(scene.labelCount, 0)];
+		for (int i = 0; scene.labels && i < scene.labelCount; i++)
+			[labels addObject:NeruVimString(scene.labels[i])];
+		CGFloat fontSize = style.fontSize > 0 ? style.fontSize : 13;
+		NSString *fontFamily = NeruVimString(style.fontFamily);
+		NSString *cursorHex = NeruVimString(style.cursorColor);
+		NSString *selectionHex = NeruVimString(style.selectionColor);
+		NSString *matchHex = NeruVimString(style.matchColor);
+		NSString *containerHex = NeruVimString(style.containerColor);
+		NSString *statusBgHex = NeruVimString(style.statusBackgroundColor);
+		NSString *statusTextHex = NeruVimString(style.statusTextColor);
+		CGFloat badgeFontSize = style.badgeFontSize > 0 ? style.badgeFontSize : 13;
+		NSString *badgeFamily = NeruVimString(style.badgeFontFamily);
+		NSString *badgeBgHex = NeruVimString(style.badgeBackground);
+		NSString *badgeTextHex = NeruVimString(style.badgeText);
+		NSString *badgeBorderHex = NeruVimString(style.badgeBorder);
+		CGFloat badgeBorderWidth = style.badgeBorderWidth;
+		CGFloat badgePadX = style.badgePaddingX;
+		CGFloat badgePadY = style.badgePaddingY;
+		int badgeRadius = style.badgeBorderRadius;
+		NSString *modeHex = NeruVimString(style.modeColor);
+		NSString *visualModeHex = NeruVimString(style.visualModeColor);
+		NSString *onModeHex = NeruVimString(style.onModeColor);
+
+		dispatch_async(dispatch_get_main_queue(), ^{
+			@autoreleasepool {
+				OverlayView *view = controller.overlayView;
+				if (!view.vimRoot)
+					view.vimRoot = [view makeContainerLayer];
+
+				NSColor *cursorColor = NeruColorFromHexString(cursorHex, [NSColor systemBlueColor]);
+				NSColor *selectionColor = NeruColorFromHexString(selectionHex, [NSColor selectedTextBackgroundColor]);
+				NSColor *matchColor = NeruColorFromHexString(matchHex, [NSColor systemYellowColor]);
+				NSColor *containerColor = NeruColorFromHexString(containerHex, [NSColor clearColor]);
+				NSColor *statusBg = NeruColorFromHexString(statusBgHex, [NSColor windowBackgroundColor]);
+				NSColor *statusText = NeruColorFromHexString(statusTextHex, [NSColor labelColor]);
+				NSColor *modeColor = NeruColorFromHexString(modeHex, [NSColor systemBlueColor]);
+				NSColor *visualModeColor = NeruColorFromHexString(visualModeHex, [NSColor systemPurpleColor]);
+				NSColor *onModeColor = NeruColorFromHexString(onModeHex, [NSColor whiteColor]);
+				NSFont *font = [view resolveFont:fontFamily size:fontSize bold:NO]
+				                   ?: [NSFont monospacedSystemFontOfSize:fontSize weight:NSFontWeightRegular];
+				NSFont *bold = [view resolveFont:fontFamily size:fontSize bold:YES]
+				                   ?: [NSFont monospacedSystemFontOfSize:fontSize weight:NSFontWeightBold];
+				NeruVimBadgeStyle badge = {
+				    .font = [view resolveFont:badgeFamily size:badgeFontSize bold:NO]
+					            ?: [NSFont systemFontOfSize:badgeFontSize weight:NSFontWeightRegular],
+				    .bold = [view resolveFont:badgeFamily size:badgeFontSize bold:YES]
+					            ?: [NSFont systemFontOfSize:badgeFontSize weight:NSFontWeightBold],
+				    .fill = NeruColorFromHexString(badgeBgHex, [NSColor windowBackgroundColor]),
+				    .text = NeruColorFromHexString(badgeTextHex, [NSColor labelColor]),
+				    .border = NeruColorFromHexString(badgeBorderHex, [NSColor clearColor]),
+				    .borderWidth = badgeBorderWidth,
+				    .padX = badgePadX,
+				    .padY = badgePadY,
+				    .radius = badgeRadius,
+				};
+				CGFloat height = view.bounds.size.height;
+				CGFloat scale = [view currentBackingScaleFactor];
+
+				[CATransaction begin];
+				[CATransaction setDisableActions:YES];
+
+				// Keep the notice across draws while its text holds, so the
+				// spinner doesn't restart on every key.
+				NSString *noticeName = [@"notice:" stringByAppendingString:notice];
+				CALayer *keptNotice = nil;
+				for (CALayer *layer in view.vimRoot.sublayers)
+					if (notice.length > 0 && [layer.name isEqualToString:noticeName])
+						keptNotice = layer;
+
+				view.vimRoot.sublayers = nil;
+				CALayer *root = view.vimRoot;
+
+				// Outline the enclosing block further out at a third the opacity.
+				if (!CGRectIsEmpty(block)) {
+					CGRect r = CGRectInset(NeruVimFlip(block, height), -12, -10);
+					NSColor *faint = [containerColor colorWithAlphaComponent:containerColor.alphaComponent / 3];
+					[root addSublayer:NeruVimBox(r, [NSColor clearColor], faint, 1, 6)];
+				}
+
+				if (!CGRectIsEmpty(container)) {
+					CGRect r = CGRectInset(NeruVimFlip(container, height), -6, -4);
+					[root addSublayer:NeruVimBox(r, [NSColor clearColor], containerColor, 1, 6)];
+				}
+
+				for (NSValue *value in selection) {
+					CGRect r = NeruVimFlip(NSRectToCGRect(value.rectValue), height);
+					[root addSublayer:NeruVimBox(r, selectionColor, [NSColor clearColor], 0, 2)];
+				}
+
+				for (NSUInteger i = 0; i < matches.count; i++) {
+					CGRect r = NeruVimFlip(NSRectToCGRect(matches[i].rectValue), height);
+					if ((int)i == current) {
+						[root addSublayer:NeruVimBox(r, [matchColor colorWithAlphaComponent:0.35], matchColor, 1, 2)];
+					} else {
+						[root addSublayer:NeruVimBox(
+						                      CGRectMake(r.origin.x, r.origin.y - 1, r.size.width, 2), matchColor,
+						                      [NSColor clearColor], 0, 0)];
+					}
+				}
+
+				// Outline while an operator waits for a motion. Otherwise a light
+				// fill with a left bar, so it reads apart from selections and
+				// matches.
+				if (!CGRectIsEmpty(cursor)) {
+					CGRect r = CGRectInset(NeruVimFlip(cursor, height), -1, -1);
+					if (pending) {
+						[root addSublayer:NeruVimBox(r, [NSColor clearColor], cursorColor, 2, 2)];
+					} else {
+						NSColor *fill = [cursorColor colorWithAlphaComponent:cursorColor.alphaComponent * 0x59 / 0xFF];
+						[root addSublayer:NeruVimBox(r, fill, [NSColor clearColor], 0, 0)];
+						[root addSublayer:NeruVimBox(
+						                      CGRectMake(r.origin.x, r.origin.y, 2, r.size.height), cursorColor,
+						                      [NSColor clearColor], 0, 0)];
+					}
+				}
+
+				// Jump labels are hint badges centered on their characters.
+				for (NSUInteger i = 0; i < labels.count && i < labelBounds.count; i++) {
+					NSAttributedString *text =
+					    [[NSAttributedString alloc] initWithString:labels[i]
+					                                    attributes:@{
+						                                    NSFontAttributeName : badge.bold,
+						                                    NSForegroundColorAttributeName : badge.text
+					                                    }];
+					CGRect c = NeruVimFlip(NSRectToCGRect(labelBounds[i].rectValue), height);
+					NSSize size = [text size];
+					CGFloat w = ceil(size.width) + 2 * badge.padX, h = ceil(size.height) + 2 * badge.padY;
+					CGRect r = CGRectMake(round(CGRectGetMidX(c) - w / 2), round(CGRectGetMidY(c) - h / 2), w, h);
+					CALayer *label = NeruVimBadge(r, badge);
+					[label addSublayer:NeruVimText(text, CGPointMake(badge.padX, badge.padY), scale)];
+					[root addSublayer:label];
+				}
+
+				if (lensAt.length > 0 && !CGRectIsEmpty(cursor)) {
+					NSMutableAttributedString *lens = [[NSMutableAttributedString alloc] init];
+					NSDictionary *plain =
+					    @{NSFontAttributeName : badge.font, NSForegroundColorAttributeName : badge.text};
+					NSDictionary *mark = @{
+						NSFontAttributeName : badge.bold,
+						NSForegroundColorAttributeName : onModeColor,
+						NSBackgroundColorAttributeName : cursorColor,
+					};
+					[lens appendAttributedString:[[NSAttributedString alloc] initWithString:lensBefore
+					                                                             attributes:plain]];
+					[lens appendAttributedString:[[NSAttributedString alloc] initWithString:lensAt attributes:mark]];
+					[lens appendAttributedString:[[NSAttributedString alloc] initWithString:lensAfter
+					                                                             attributes:plain]];
+
+					NSSize size = [lens size];
+					CGRect c = NeruVimFlip(cursor, height);
+					CGFloat w = ceil(size.width) + 2 * badge.padX, h = ceil(size.height) + 2 * badge.padY;
+					// Above the cursor, or below if there's no room.
+					CGFloat y = CGRectGetMaxY(c) + 6;
+					if (y + h > view.bounds.size.height)
+						y = c.origin.y - 6 - h;
+					CGFloat x = MIN(MAX(c.origin.x - badge.padX, 0), MAX(view.bounds.size.width - w, 0));
+					CALayer *box = NeruVimBadge(CGRectMake(x, y, w, h), badge);
+					[box addSublayer:NeruVimText(lens, CGPointMake(badge.padX, badge.padY), scale)];
+					[root addSublayer:box];
+				}
+
+				if (mode.length > 0 && !CGRectIsEmpty(region)) {
+					[root addSublayer:NeruVimStatusBar(
+					                      NeruVimFlip(region, height), mode, modeKind, status, statusTyped, statusRight,
+					                      font, bold, statusBg, statusText, badge.border, modeColor, visualModeColor,
+					                      onModeColor, scale)];
+				}
+
+				if (notice.length > 0 && !CGRectIsEmpty(region)) {
+					CALayer *card =
+					    NeruVimNotice(notice, NeruVimFlip(region, height), font, bold, badge, modeColor, scale);
+					if (keptNotice && CGRectEqualToRect(keptNotice.frame, card.frame))
+						card = keptNotice;
+					card.name = noticeName;
+					[root addSublayer:card];
+				}
+
+				[CATransaction commit];
+
+				// Vim draws its own layers and never goes through renderLayers.
+				if (view.keyTimed)
+					NeruKeyTimingFrameRendered(true);
+
+				NeruOrderOverlayWindowIfDrawable(controller, NO);
+			}
+		});
+	}
+}
+
+void NeruClearVim(OverlayWindow window) {
+	if (!window)
+		return;
+
+	OverlayWindowController *controller = (__bridge OverlayWindowController *)window;
+
+	dispatch_async(dispatch_get_main_queue(), ^{
+		@autoreleasepool {
+			[CATransaction begin];
+			[CATransaction setDisableActions:YES];
+			controller.overlayView.vimRoot.sublayers = nil;
+			[CATransaction commit];
+		}
+	});
+}

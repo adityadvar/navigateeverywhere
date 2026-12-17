@@ -1,0 +1,435 @@
+//go:build darwin
+
+package recursivegrid
+
+/*
+#cgo CFLAGS: -x objective-c -fobjc-arc
+#include "../../../platform/darwin/overlay.h"
+#include <stdlib.h>
+
+// Callback function that Go can reference.
+extern void recursiveGridResizeCompletionCallback(void* context);
+*/
+import "C"
+
+import (
+	"image"
+	"strings"
+	"sync"
+	"unsafe"
+
+	"go.uber.org/zap"
+
+	"github.com/y3owk1n/neru/internal/adapter/overlay/render/overlayutil"
+	// Links the Objective-C behind overlay.h. See ADR 0009.
+	_ "github.com/y3owk1n/neru/internal/adapter/platform/darwin"
+	"github.com/y3owk1n/neru/internal/config"
+	"github.com/y3owk1n/neru/internal/domain"
+	"github.com/y3owk1n/neru/internal/domain/recursivegrid"
+)
+
+//export recursiveGridResizeCompletionCallback
+func recursiveGridResizeCompletionCallback(context unsafe.Pointer) {
+	ctx := *(*overlayutil.CallbackContext)(context)
+	overlayutil.FreeCallbackContext(context)
+	overlayutil.CompleteGlobalCallback(ctx.CallbackID, ctx.Generation)
+}
+
+const (
+	// NSWindowSharingNone hides the window from screen sharing.
+	NSWindowSharingNone = 0
+	// NSWindowSharingReadOnly shows the window in screen sharing.
+	NSWindowSharingReadOnly = 1
+	// millisecondsPerSecond converts config milliseconds into native seconds.
+	millisecondsPerSecond = 1000.0
+)
+
+// Overlay manages the rendering of recursive_grid overlays using native platform APIs.
+type Overlay struct {
+	window C.OverlayWindow
+	config config.RecursiveGridConfig
+	logger *zap.Logger
+	// keysMismatch warns once per key mapping that doesn't fit the grid.
+	keysMismatch overlayutil.WarnLatch
+	lastBounds   image.Rectangle
+	lastDims     domain.GridDimensions
+	lastDepth    int
+	hasLast      bool
+
+	// configMu protects config from concurrent read/write.
+	configMu sync.RWMutex
+
+	callbackManager     *overlayutil.CallbackManager
+	styleCache          *overlayutil.StyleCache
+	labels              overlayutil.LabelCache
+	virtualPointerCfg   config.VirtualPointerUI
+	virtualPointerColor string
+
+	// drawMu serializes draw operations against cache invalidation.
+	// Draw paths hold RLock, and freeAllCaches holds Lock.
+	drawMu sync.RWMutex
+}
+
+// NewOverlayWithWindow creates a recursive_grid overlay instance using a shared window.
+func NewOverlayWithWindow(
+	cfg config.RecursiveGridConfig,
+	logger *zap.Logger,
+	windowPtr unsafe.Pointer,
+) *Overlay {
+	base := overlayutil.NewBaseOverlayWithWindow(logger, windowPtr)
+	base.CallbackManager.SetComponent("recursivegrid")
+
+	return &Overlay{
+		window:          C.OverlayWindow(base.Window),
+		config:          cfg,
+		logger:          logger,
+		callbackManager: base.CallbackManager,
+		styleCache:      base.StyleCache,
+	}
+}
+
+// Window returns the overlay window.
+func (o *Overlay) Window() C.OverlayWindow {
+	return o.window
+}
+
+// Config returns the recursive_grid config.
+func (o *Overlay) Config() config.RecursiveGridConfig {
+	o.configMu.RLock()
+	defer o.configMu.RUnlock()
+
+	return o.config
+}
+
+// Logger returns the logger.
+func (o *Overlay) Logger() *zap.Logger {
+	return o.logger
+}
+
+// SetConfig updates the overlay's config.
+func (o *Overlay) SetConfig(cfg config.RecursiveGridConfig) {
+	o.configMu.Lock()
+	o.config = cfg
+	o.configMu.Unlock()
+
+	o.freeAllCaches()
+}
+
+// SetVirtualPointerConfig stores the virtual pointer UI config. color is the
+// text color hex, already resolved for the active theme.
+func (o *Overlay) SetVirtualPointerConfig(cfg config.VirtualPointerUI, color string) {
+	o.configMu.Lock()
+	o.virtualPointerCfg = cfg
+	o.virtualPointerColor = color
+	o.configMu.Unlock()
+}
+
+// Show displays the overlay window.
+func (o *Overlay) Show() {
+	C.NeruShowOverlayWindow(o.window)
+}
+
+// Hide hides the overlay window.
+func (o *Overlay) Hide() {
+	C.NeruHideOverlayWindow(o.window)
+}
+
+// Clear clears the overlay window and resets state.
+func (o *Overlay) Clear() {
+	C.NeruClearOverlay(o.window)
+	o.lastBounds = image.Rectangle{}
+	o.lastDims = domain.GridDimensions{}
+	o.lastDepth = 0
+	o.hasLast = false
+}
+
+// ShowVirtualPointer renders a virtual pointer at the current selection point.
+func (o *Overlay) ShowVirtualPointer(
+	point image.Point,
+	size int,
+	fillColor string,
+) {
+	o.configMu.RLock()
+	appearance := o.virtualPointerCfg
+	textColor := o.virtualPointerColor
+	o.configMu.RUnlock()
+
+	overlayutil.ShowCursorIndicator(
+		unsafe.Pointer(o.window), point, size, fillColor, appearance, textColor,
+	)
+}
+
+// HideVirtualPointer removes the virtual pointer from the overlay.
+func (o *Overlay) HideVirtualPointer() {
+	C.NeruHideCursorIndicator(o.window)
+}
+
+// Cleanup frees the Go side resources but keeps the native window. Use it for
+// overlays sharing the Manager's window.
+func (o *Overlay) Cleanup() {
+	if o.callbackManager != nil {
+		o.callbackManager.Cleanup()
+	}
+	o.freeAllCaches()
+}
+
+// Destroy destroys the overlay window.
+func (o *Overlay) Destroy() {
+	o.Cleanup()
+
+	if o.window != nil {
+		C.NeruDestroyOverlayWindow(o.window)
+		o.window = nil
+	}
+}
+
+// ResizeToMainScreen resizes the overlay window to the current main screen.
+func (o *Overlay) ResizeToMainScreen() {
+	C.NeruResizeOverlayToMainScreen(o.window)
+}
+
+// ResizeToActiveScreen resizes the overlay window with callback notification.
+// Falls back to a non-callback resize if the callback ID pool is exhausted.
+func (o *Overlay) ResizeToActiveScreen() {
+	started := o.callbackManager.StartResizeOperation(func(callbackID uint64, generation uint64) {
+		contextPtr := overlayutil.CallbackIDToPointer(callbackID, generation)
+		C.NeruResizeOverlayToActiveScreenWithCallback(
+			o.window,
+			C.ResizeCompletionCallback(C.recursiveGridResizeCompletionCallback),
+			contextPtr,
+		)
+	})
+	if !started {
+		C.NeruResizeOverlayToActiveScreen(o.window)
+	}
+}
+
+// DrawRecursiveGrid draws the recursive grid for bounds, depth, keys and dims.
+// nextKeys and nextDims describe the next depth, shown as the sub-key preview
+// in each cell. Dims is a GridDimensions so cols and rows can't be swapped
+// (#1313).
+func (o *Overlay) DrawRecursiveGrid(
+	bounds image.Rectangle,
+	depth int,
+	keys string,
+	dims domain.GridDimensions,
+	nextKeys string,
+	nextDims domain.GridDimensions,
+	style Style,
+	virtualPointer VirtualPointerState,
+) error {
+	if bounds.Empty() {
+		o.Clear()
+
+		return nil
+	}
+
+	if ce := o.logger.Check(zap.DebugLevel, "Drawing recursive-grid"); ce != nil {
+		ce.Write(
+			zap.Int("bounds_x", bounds.Min.X),
+			zap.Int("bounds_y", bounds.Min.Y),
+			zap.Int("bounds_width", bounds.Dx()),
+			zap.Int("bounds_height", bounds.Dy()),
+			zap.Int("depth", depth),
+			zap.Int("grid_cols", dims.Cols),
+			zap.Int("grid_rows", dims.Rows),
+			zap.String("keys", keys),
+		)
+	}
+
+	// An unusable shape falls back to the default, and so do the keys, which
+	// were cut for the replaced shape. See recursivegrid.UsableDimensions.
+	usableDims, asGiven := recursivegrid.UsableDimensions(dims)
+	if !asGiven {
+		keys = recursivegrid.DefaultKeys
+	}
+
+	dims = usableDims
+	keyCount := dims.CellCount()
+
+	keyRunes := []rune(keys)
+	if len(keyRunes) != keyCount {
+		o.keysMismatch.Warn(o.logger, keys,
+			"Recursive-grid keys do not match the cell count; some cells will have empty labels",
+			zap.Int("key_count", len(keyRunes)),
+			zap.Int("expected", keyCount),
+		)
+	}
+
+	// Hold drawMu from label lookup through the C draw so freeAllCaches can't
+	// free labels mid draw.
+	o.drawMu.RLock()
+
+	cellRects := recursivegrid.ComputeGridCells(bounds, dims)
+
+	cells := make([]C.GridCell, keyCount)
+
+	for idx, cellRect := range cellRects {
+		labelStr := ""
+		if idx < len(keyRunes) {
+			labelStr = string(keyRunes[idx])
+		}
+		label := style.LabelChar()
+		if label == "" {
+			label = strings.ToUpper(labelStr)
+		}
+		cells[idx] = C.GridCell{
+			label:               (*C.char)(o.labels.Get(label)),
+			bounds:              o.rectToCRect(cellRect),
+			isMatched:           C.int(0),
+			isSubgrid:           C.int(0),
+			matchedPrefixLength: C.int(0),
+		}
+	}
+
+	subKeyLabel := style.SubKeyPreviewLabelChar()
+	if subKeyLabel != "" {
+		subKeyLabel = strings.Repeat(subKeyLabel, nextDims.CellCount())
+	} else {
+		subKeyLabel = strings.ToUpper(nextKeys)
+	}
+
+	cachedStyle := o.styleCache.Get(func(cached *overlayutil.CachedStyle) {
+		cached.FontFamily = unsafe.Pointer(C.CString(style.FontFamily()))
+		cached.BgColor = unsafe.Pointer(C.CString(style.HighlightColor()))
+		cached.LabelBgColor = unsafe.Pointer(C.CString(style.LabelBackgroundColor()))
+		cached.TextColor = unsafe.Pointer(C.CString(style.TextColor()))
+		cached.MatchedTextColor = unsafe.Pointer(C.CString(style.TextColor()))
+		cached.MatchedBgColor = unsafe.Pointer(C.CString(style.HighlightColor()))
+		cached.MatchedBorderColor = unsafe.Pointer(C.CString(style.LineColor()))
+		cached.BorderColor = unsafe.Pointer(C.CString(style.LineColor()))
+		cached.SubKeyTextColor = unsafe.Pointer(C.CString(style.SubKeyPreviewTextColor()))
+		cached.SubKeyFontFamily = unsafe.Pointer(C.CString(style.FontFamily()))
+	})
+
+	shouldAnimate := o.Config().Animation.Enabled && o.hasLast && depth != o.lastDepth &&
+		!o.lastBounds.Empty()
+
+	// Points and pixels match here, so scale is 1. Animation frames never come
+	// back to Go, so the transition sizes are fitted now.
+	fitted := style.FitDraw(1, cellRects, nextDims)
+	held := fitted
+
+	if shouldAnimate {
+		held = style.FitTransition(1, o.transitionOrigins(dims), cellRects, nextDims)
+	}
+
+	finalStyle := C.GridCellStyle{
+		fontSize:                    C.int(fitted.LabelSize),
+		hideLabel:                   C.int(boolToInt(!fitted.ShowLabel)),
+		transitionFontSize:          C.int(held.LabelSize),
+		transitionHideLabel:         C.int(boolToInt(!held.ShowLabel)),
+		fontFamily:                  (*C.char)(cachedStyle.FontFamily),
+		backgroundColor:             (*C.char)(cachedStyle.BgColor),
+		labelBackgroundColor:        (*C.char)(cachedStyle.LabelBgColor),
+		textColor:                   (*C.char)(cachedStyle.TextColor),
+		matchedTextColor:            (*C.char)(cachedStyle.MatchedTextColor),
+		matchedBackgroundColor:      (*C.char)(cachedStyle.MatchedBgColor),
+		matchedBorderColor:          (*C.char)(cachedStyle.MatchedBorderColor),
+		borderColor:                 (*C.char)(cachedStyle.BorderColor),
+		borderWidth:                 C.int(style.LineWidth()),
+		drawLabelBackground:         C.int(boolToInt(style.LabelBackground())),
+		labelBackgroundPaddingX:     C.int(style.LabelBackgroundPaddingX()),
+		labelBackgroundPaddingY:     C.int(style.LabelBackgroundPaddingY()),
+		labelBackgroundBorderRadius: C.int(style.LabelBackgroundBorderRadius()),
+		labelBackgroundBorderWidth:  C.int(style.LabelBackgroundBorderWidth()),
+		subKeyGridCols:              C.int(nextDims.Cols),
+		subKeyGridRows:              C.int(nextDims.Rows),
+		drawSubKeyPreview: C.int(boolToInt(
+			style.PreviewsNextDepth(len(nextKeys), nextDims) && fitted.ShowPreview,
+		)),
+		subKeyFontSize:              C.int(fitted.PreviewSize),
+		transitionSubKeyFontSize:    C.int(held.PreviewSize),
+		transitionHideSubKeyPreview: C.int(boolToInt(!held.ShowPreview)),
+		subKeyFontFamily:            (*C.char)(cachedStyle.SubKeyFontFamily),
+		subKeyTextColor:             (*C.char)(cachedStyle.SubKeyTextColor),
+		subKeyKeys:                  (*C.char)(o.labels.Get(subKeyLabel)),
+	}
+
+	transitionDurationSeconds := float64(o.Config().Animation.DurationMS) / millisecondsPerSecond
+	if shouldAnimate {
+		C.NeruAnimateRecursiveGridTransition(
+			o.window,
+			&cells[0],
+			C.int(len(cells)),
+			finalStyle,
+			C.double(transitionDurationSeconds),
+		)
+	} else {
+		C.NeruDrawGridCells(o.window, &cells[0], C.int(len(cells)), finalStyle)
+	}
+
+	if virtualPointer.Visible {
+		o.ShowVirtualPointer(
+			virtualPointer.Position,
+			virtualPointer.Size,
+			virtualPointer.FillColor,
+		)
+	} else {
+		o.HideVirtualPointer()
+	}
+
+	o.drawMu.RUnlock()
+	o.lastBounds = bounds
+	o.lastDims = dims
+	o.lastDepth = depth
+	o.hasLast = true
+
+	return nil
+}
+
+// SetSharingType sets the window sharing type for screen sharing visibility.
+func (o *Overlay) SetSharingType(hide bool) {
+	sharingType := C.int(NSWindowSharingReadOnly)
+	if hide {
+		sharingType = C.int(NSWindowSharingNone)
+	}
+
+	C.NeruSetOverlaySharingType(o.window, sharingType)
+}
+
+// rectToCRect converts a Go image.Rectangle to a C CGRect.
+func (o *Overlay) rectToCRect(rect image.Rectangle) C.CGRect {
+	return C.CGRect{
+		origin: C.CGPoint{
+			x: C.double(rect.Min.X),
+			y: C.double(rect.Min.Y),
+		},
+		size: C.CGSize{
+			width:  C.double(rect.Dx()),
+			height: C.double(rect.Dy()),
+		},
+	}
+}
+
+// freeAllCaches frees the style and label caches under drawMu, so no draw in
+// flight sees a freed pointer.
+func (o *Overlay) freeAllCaches() {
+	o.drawMu.Lock()
+	defer o.drawMu.Unlock()
+
+	o.styleCache.Free()
+	o.labels.Free()
+}
+
+func boolToInt(v bool) int {
+	if v {
+		return 1
+	}
+
+	return 0
+}
+
+// transitionOrigins returns the cells a transition's first frame may use, so
+// labels can be fitted before it starts. The native view picks the last cells
+// or the new shape over the last bounds (startGridTransitionToCells), so both
+// are returned.
+func (o *Overlay) transitionOrigins(dims domain.GridDimensions) []image.Rectangle {
+	origins := recursivegrid.ComputeGridCells(o.lastBounds, dims)
+
+	if lastDims, ok := recursivegrid.UsableDimensions(o.lastDims); ok && lastDims != dims {
+		origins = append(origins, recursivegrid.ComputeGridCells(o.lastBounds, lastDims)...)
+	}
+
+	return origins
+}
